@@ -2,7 +2,10 @@ package install
 
 import (
 	_ "embed"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +13,23 @@ import (
 
 	"go.noz.one/scg/internal/scoop"
 )
+
+const (
+	imageSubsystemWindowsGUI uint16 = 2
+	imageSubsystemWindowsCUI uint16 = 3
+
+	peDOSSignature    uint16 = 0x5A4D
+	peNTSignature     uint32 = 0x00004550
+	peOptionalMagic32 uint16 = 0x10B
+	peOptionalMagic64 uint16 = 0x20B
+
+	peDOSHeaderMinSize = 0x40
+	peLfanewOffset     = 0x3C
+	peOptHeaderOffset  = 0x18
+	peSubsystemOffset  = 0x5C
+)
+
+var errInvalidPE = errors.New("invalid PE file")
 
 //go:embed assets/shim.exe
 var shimExe []byte
@@ -171,7 +191,88 @@ func createSingleShim(def ShimDef, appCurrentDir, shimDir string) error {
 		return fmt.Errorf("failed to write shim exe: %w", err)
 	}
 
+	// Scoop's shim checks its own PE subsystem at runtime, so patch GUI targets onto the shim copy.
+	if sub, ok := getPESubsystem(absTarget); ok && sub == imageSubsystemWindowsGUI {
+		if err := setPESubsystem(shimExePath, imageSubsystemWindowsGUI); err != nil {
+			return fmt.Errorf("failed to set GUI subsystem on shim exe: %w", err)
+		}
+	}
+
 	return nil
+}
+
+func readPESubsystemOffset(f *os.File) (int64, uint16, error) {
+	var dosHeader [peDOSHeaderMinSize]byte
+	if _, err := f.ReadAt(dosHeader[:], 0); err != nil {
+		if errors.Is(err, io.EOF) {
+			return 0, 0, errInvalidPE
+		}
+		return 0, 0, err
+	}
+	if binary.LittleEndian.Uint16(dosHeader[0:2]) != peDOSSignature {
+		return 0, 0, errInvalidPE
+	}
+
+	eLfanew := binary.LittleEndian.Uint32(dosHeader[peLfanewOffset : peLfanewOffset+4])
+	if eLfanew < peDOSHeaderMinSize {
+		return 0, 0, errInvalidPE
+	}
+
+	peBase := int64(eLfanew)
+	var peBuf [peSubsystemOffset + 2]byte
+	if _, err := f.ReadAt(peBuf[:], peBase); err != nil {
+		if errors.Is(err, io.EOF) {
+			return 0, 0, errInvalidPE
+		}
+		return 0, 0, err
+	}
+	if binary.LittleEndian.Uint32(peBuf[0:4]) != peNTSignature {
+		return 0, 0, errInvalidPE
+	}
+
+	magic := binary.LittleEndian.Uint16(peBuf[peOptHeaderOffset : peOptHeaderOffset+2])
+	if magic != peOptionalMagic32 && magic != peOptionalMagic64 {
+		return 0, 0, errInvalidPE
+	}
+
+	subsystem := binary.LittleEndian.Uint16(peBuf[peSubsystemOffset : peSubsystemOffset+2])
+	return peBase + peSubsystemOffset, subsystem, nil
+}
+
+func getPESubsystem(path string) (uint16, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = f.Close() }()
+
+	_, subsystem, err := readPESubsystemOffset(f)
+	if err != nil {
+		return 0, false
+	}
+	return subsystem, true
+}
+
+func setPESubsystem(path string, subsystem uint16) (retErr error) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
+	}()
+
+	offset, _, err := readPESubsystemOffset(f)
+	if err != nil {
+		return err
+	}
+
+	var raw [2]byte
+	binary.LittleEndian.PutUint16(raw[:], subsystem)
+	_, err = f.WriteAt(raw[:], offset)
+	return err
 }
 
 // RemoveShims removes all shim files for the given app name and bin definitions.

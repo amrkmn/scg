@@ -25,10 +25,10 @@ Use the real Scoop installation as the compatibility reference when behavior is 
 ## Build prerequisites
 
 - Go 1.26+ (`go.mod` uses `go 1.26`; CI uses `stable`).
-- Zig 0.16.0 for building the embedded shim.
+- Zig 0.17.0+ for building the embedded shim.
 - Windows for normal runtime behavior and CI parity.
 
-The shim binary is generated from `shim/src/main.zig` and copied to `internal/install/assets/shim.exe`, which is embedded by `internal/install/shim.go`.
+The shim binary is generated from `shim/shim.zig` (along with `shim/version` and `shim/shim.manifest`, following `ScoopInstaller/Shim` SPEC v1.2) and copied to `internal/install/assets/shim.exe`, which is embedded by `internal/install/shim.go`.
 
 `internal/install/assets/shim.exe` is gitignored. If it is missing, stale, or `shim/` changes, run:
 
@@ -42,7 +42,7 @@ Use `make`.
 
 ```sh
 make build                 # Build dist/scg.exe; runs build-shim first
-make build-shim            # Build shim/src/main.zig into internal/install/assets/shim.exe
+make build-shim            # Build shim/shim.zig into internal/install/assets/shim.exe
 make test                  # Run go test ./...
 make bench                 # Run benchmarks
 make lint                  # Run golangci-lint --timeout=5m
@@ -85,7 +85,7 @@ internal/git/            -> git commands used for bucket management
 internal/known/          -> known Scoop bucket list
 internal/ui/             -> output formatting, tables, colors, loader
 internal/utils/          -> small helpers
-shim/src/main.zig        -> Windows shim executable source
+shim/shim.zig            -> Windows shim executable source (ScoopInstaller/Shim SPEC v1.2)
 ```
 
 Context flow:
@@ -139,7 +139,7 @@ Business logic belongs in `internal/service/` or `internal/install/`, not direct
 - Go writes `.shim` metadata files and shim `.exe` files in the Scoop shims directory.
 - The shim executable is built from Zig and embedded with `//go:embed assets/shim.exe`.
 - `internal/install/shim.go` falls back to Scoop's `kiennq/shim.exe` if the embedded binary is unavailable.
-- Rebuild the shim after changing `shim/src/main.zig` or `shim/build.zig`.
+- Rebuild the shim after changing `shim/shim.zig`, `shim/build.zig`, `shim/version`, or `shim/shim.manifest`.
 
 ### Output
 

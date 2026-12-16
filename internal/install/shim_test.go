@@ -1,6 +1,10 @@
 package install
 
 import (
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -184,6 +188,177 @@ func TestShimName(t *testing.T) {
 		t.Run(tt.input, func(t *testing.T) {
 			if got := shimName(tt.input); got != tt.want {
 				t.Errorf("shimName(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+func writeSyntheticPE(t *testing.T, path string, magic, subsystem uint16) {
+	t.Helper()
+	const eLfanew uint32 = 0x80
+	buf := make([]byte, eLfanew+peSubsystemOffset+2)
+	binary.LittleEndian.PutUint16(buf[0:2], peDOSSignature)
+	binary.LittleEndian.PutUint32(buf[peLfanewOffset:peLfanewOffset+4], eLfanew)
+	binary.LittleEndian.PutUint32(buf[eLfanew:eLfanew+4], peNTSignature)
+	binary.LittleEndian.PutUint16(buf[eLfanew+peOptHeaderOffset:eLfanew+peOptHeaderOffset+2], magic)
+	binary.LittleEndian.PutUint16(buf[eLfanew+peSubsystemOffset:eLfanew+peSubsystemOffset+2], subsystem)
+	if err := os.WriteFile(path, buf, 0o755); err != nil {
+		t.Fatalf("failed to write synthetic PE: %v", err)
+	}
+}
+
+func TestPESubsystem(t *testing.T) {
+	t.Run("valid PE32 and PE32+ roundtrip", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			magic   uint16
+			initial uint16
+			patched uint16
+		}{
+			{"PE32 CUI to GUI", peOptionalMagic32, imageSubsystemWindowsCUI, imageSubsystemWindowsGUI},
+			{"PE32+ GUI to CUI", peOptionalMagic64, imageSubsystemWindowsGUI, imageSubsystemWindowsCUI},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				p := filepath.Join(t.TempDir(), "app.exe")
+				writeSyntheticPE(t, p, tt.magic, tt.initial)
+
+				got, ok := getPESubsystem(p)
+				if !ok || got != tt.initial {
+					t.Fatalf("getPESubsystem() = (%d, %v), want (%d, true)", got, ok, tt.initial)
+				}
+
+				if err := setPESubsystem(p, tt.patched); err != nil {
+					t.Fatalf("setPESubsystem(%d) unexpected error: %v", tt.patched, err)
+				}
+
+				got, ok = getPESubsystem(p)
+				if !ok || got != tt.patched {
+					t.Fatalf("after patch getPESubsystem() = (%d, %v), want (%d, true)", got, ok, tt.patched)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid and missing files", func(t *testing.T) {
+		dir := t.TempDir()
+
+		nonPE := filepath.Join(dir, "text.txt")
+		if err := os.WriteFile(nonPE, []byte("not a PE executable"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		truncated := filepath.Join(dir, "truncated.exe")
+		truncBuf := make([]byte, peDOSHeaderMinSize)
+		binary.LittleEndian.PutUint16(truncBuf[0:2], peDOSSignature)
+		binary.LittleEndian.PutUint32(truncBuf[peLfanewOffset:peLfanewOffset+4], 0x80)
+		if err := os.WriteFile(truncated, truncBuf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		badLfanew := filepath.Join(dir, "bad_lfanew.exe")
+		badLfaBuf := make([]byte, 0x100)
+		binary.LittleEndian.PutUint16(badLfaBuf[0:2], peDOSSignature)
+		binary.LittleEndian.PutUint32(badLfaBuf[peLfanewOffset:peLfanewOffset+4], 0x10)
+		if err := os.WriteFile(badLfanew, badLfaBuf, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		badNT := filepath.Join(dir, "bad_nt.exe")
+		writeSyntheticPE(t, badNT, peOptionalMagic64, imageSubsystemWindowsCUI)
+		raw, err := os.ReadFile(badNT)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binary.LittleEndian.PutUint32(raw[0x80:0x84], 0x00004142)
+		if err := os.WriteFile(badNT, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		badMagic := filepath.Join(dir, "bad_magic.exe")
+		writeSyntheticPE(t, badMagic, 0x0999, imageSubsystemWindowsCUI)
+
+		missing := filepath.Join(dir, "missing.exe")
+
+		for _, p := range []string{nonPE, truncated, badLfanew, badNT, badMagic, missing} {
+			if sub, ok := getPESubsystem(p); ok {
+				t.Errorf("getPESubsystem(%s) = (%d, true), want (_, false)", filepath.Base(p), sub)
+			}
+			if err := setPESubsystem(p, imageSubsystemWindowsGUI); err == nil {
+				t.Errorf("setPESubsystem(%s) = nil, want error", filepath.Base(p))
+			}
+		}
+	})
+}
+
+func TestCreateSingleShimSubsystem(t *testing.T) {
+	tests := []struct {
+		name          string
+		setupTarget   func(t *testing.T, targetPath string)
+		wantSubsystem uint16
+	}{
+		{
+			name: "GUI target patches shim exe subsystem to GUI",
+			setupTarget: func(t *testing.T, targetPath string) {
+				writeSyntheticPE(t, targetPath, peOptionalMagic64, imageSubsystemWindowsGUI)
+			},
+			wantSubsystem: imageSubsystemWindowsGUI,
+		},
+		{
+			name: "CUI target keeps shim exe subsystem as CUI",
+			setupTarget: func(t *testing.T, targetPath string) {
+				writeSyntheticPE(t, targetPath, peOptionalMagic64, imageSubsystemWindowsCUI)
+			},
+			wantSubsystem: imageSubsystemWindowsCUI,
+		},
+		{
+			name: "non-PE target keeps shim exe subsystem as CUI",
+			setupTarget: func(t *testing.T, targetPath string) {
+				if err := os.WriteFile(targetPath, []byte("script"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantSubsystem: imageSubsystemWindowsCUI,
+		},
+		{
+			name:          "missing target keeps shim exe subsystem as CUI",
+			setupTarget:   func(t *testing.T, targetPath string) {},
+			wantSubsystem: imageSubsystemWindowsCUI,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			appDir := filepath.Join(root, "app")
+			shimDir := filepath.Join(root, "shims")
+			if err := os.MkdirAll(appDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			targetPath := filepath.Join(appDir, "tool.exe")
+			tt.setupTarget(t, targetPath)
+
+			def := ShimDef{Target: "tool.exe", Name: "tool"}
+			if err := createSingleShim(def, appDir, shimDir); err != nil {
+				t.Fatalf("createSingleShim() unexpected error: %v", err)
+			}
+
+			shimFile, err := os.ReadFile(filepath.Join(shimDir, "tool.shim"))
+			if err != nil {
+				t.Fatalf("failed to read .shim file: %v", err)
+			}
+			if !strings.Contains(string(shimFile), targetPath) {
+				t.Errorf(".shim content %q missing target path %q", string(shimFile), targetPath)
+			}
+
+			gotSub, ok := getPESubsystem(filepath.Join(shimDir, "tool.exe"))
+			if !ok {
+				t.Fatal("getPESubsystem(shim.exe) returned false")
+			}
+			if gotSub != tt.wantSubsystem {
+				t.Errorf("shim subsystem = %d, want %d", gotSub, tt.wantSubsystem)
 			}
 		})
 	}

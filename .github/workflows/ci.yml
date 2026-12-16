@@ -30,13 +30,13 @@ jobs:
       - name: Set up Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: "0.16.0"
+          version: "0.17.1"
 
       - name: Cache Zig build
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
-          path: .zig-cache
-          key: zig-shim-${{ hashFiles('shim/src/main.zig', 'shim/build.zig') }}
+          path: shim/.zig-cache
+          key: zig-shim-${{ hashFiles('shim/shim.zig', 'shim/build.zig', 'shim/version', 'shim/shim.manifest') }}
           restore-keys: |
             zig-shim-
 
@@ -64,13 +64,13 @@ jobs:
       - name: Set up Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: "0.16.0"
+          version: "0.17.1"
 
       - name: Cache Zig build
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
-          path: .zig-cache
-          key: zig-shim-${{ hashFiles('shim/src/main.zig', 'shim/build.zig') }}
+          path: shim/.zig-cache
+          key: zig-shim-${{ hashFiles('shim/shim.zig', 'shim/build.zig', 'shim/version', 'shim/shim.manifest') }}
           restore-keys: |
             zig-shim-
 
@@ -96,13 +96,13 @@ jobs:
       - name: Set up Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: "0.16.0"
+          version: "0.17.1"
 
       - name: Cache Zig build
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
-          path: .zig-cache
-          key: zig-shim-${{ hashFiles('shim/src/main.zig', 'shim/build.zig') }}
+          path: shim/.zig-cache
+          key: zig-shim-${{ hashFiles('shim/shim.zig', 'shim/build.zig', 'shim/version', 'shim/shim.manifest') }}
           restore-keys: |
             zig-shim-
 

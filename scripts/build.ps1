@@ -14,7 +14,7 @@ function Assert-BuildTools {
         $missing += "  - go: install Go 1.26+ from https://go.dev/dl/ and ensure 'go' is on PATH."
     }
     if (-not (Get-Command 'zig' -ErrorAction SilentlyContinue)) {
-        $missing += "  - zig: install Zig 0.16.0 (see https://ziglang.org/download/) and ensure 'zig' is on PATH."
+        $missing += "  - zig: install Zig 0.17.0+ (see https://ziglang.org/download/) and ensure 'zig' is on PATH."
     }
     if (-not (Get-Command 'git' -ErrorAction SilentlyContinue)) {
         $missing += "  - git: install Git from https://git-scm.com/downloads and ensure 'git' is on PATH."
@@ -68,17 +68,17 @@ function Build-One {
     )
 
     if ($TargetArch -eq 'amd64') {
-        $zigTarget = 'x86_64-windows'
+        $zigTarget = 'x86_64-windows-gnu'
         $zigPrefix = 'zig-out/x64'
         $goos = 'windows'
         $goarch = 'amd64'
     } elseif ($TargetArch -eq '386') {
-        $zigTarget = 'x86-windows'
+        $zigTarget = 'x86-windows-gnu'
         $zigPrefix = 'zig-out/x86'
         $goos = 'windows'
         $goarch = '386'
     } else {
-        $zigTarget = 'aarch64-windows'
+        $zigTarget = 'aarch64-windows-gnu'
         $zigPrefix = 'zig-out/arm64'
         $goos = 'windows'
         $goarch = 'arm64'
@@ -87,7 +87,10 @@ function Build-One {
     # Build shim for target arch
     Push-Location "$root\shim"
     try {
-        & zig build "-Dtarget=$zigTarget" --prefix $zigPrefix
+        & zig build "-Dtarget=$zigTarget" --release=small -Dstrip=true --prefix $zigPrefix
+        if ($LASTEXITCODE -ne 0) {
+            throw "zig build failed for $TargetArch"
+        }
     } finally {
         Pop-Location
     }

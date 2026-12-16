@@ -17,7 +17,7 @@ scoop install amrkmn/scg
 
 Requirements:
 - Go (1.26+)
-- Zig (required to build `shim.exe`)
+- Zig (0.17.0+, required to build `shim.exe`)
 - Scoop (required to use `scg install/update/...` commands)
 
 ```powershell
