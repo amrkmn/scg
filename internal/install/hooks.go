@@ -96,6 +96,9 @@ func RunInstallerHook(hookType string, installer any, appDir string, envVars map
 
 func runInstallerFile(hookType, appDir, fileName string, args []string, envVars map[string]string) error {
 	installerPath := filepath.Join(appDir, filepath.FromSlash(fileName))
+	if !IsPathInDir(appDir, installerPath) {
+		return fmt.Errorf("%s file %q is outside app directory", hookType, fileName)
+	}
 	if _, err := os.Stat(installerPath); err != nil {
 		return fmt.Errorf("%s file not found: %s", hookType, installerPath)
 	}
@@ -228,6 +231,7 @@ func SetupHookEnvVars(dir, originalDir, version, architecture, appName, persistD
 		"architecture": architecture,
 		"arch":         architecture, // legacy alias
 		"app":          appName,
+		"bucket":       "",
 
 		// Paths
 		"persist_dir": persistDir,

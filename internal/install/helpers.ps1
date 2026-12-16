@@ -21,9 +21,9 @@ function Get-HelperPath {
                 return (Find-HelperApp 'innounp' 'innounp.exe')
             }
             'Dark' {
-                $p = Find-HelperApp 'wixtoolset' 'wix.exe'
+                $p = Find-HelperApp 'dark' 'dark.exe'
                 if ($p) { return $p }
-                return (Find-HelperApp 'dark' 'dark.exe')
+                return (Find-HelperApp 'wixtoolset' 'wix.exe')
             }
             'Aria2'   { return (Find-HelperApp 'aria2' 'aria2c.exe') }
             'Git'     {

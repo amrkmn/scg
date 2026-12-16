@@ -1,9 +1,18 @@
 package scoop
 
 import (
+	"errors"
 	"os"
+	"path/filepath"
 
 	jsoniter "github.com/json-iterator/go"
+)
+
+const (
+	// ManifestFilename is the Scoop v0.6.0+ saved manifest filename.
+	ManifestFilename = "scoop-manifest.json"
+	// LegacyManifestFilename is the pre-0.6.0 saved manifest filename.
+	LegacyManifestFilename = "manifest.json"
 )
 
 var jsonFast = jsoniter.ConfigCompatibleWithStandardLibrary
@@ -37,6 +46,33 @@ type Manifest struct {
 	PostUninstall any               `json:"post_uninstall"` // string or []string
 	Autoupdate    any               `json:"autoupdate"`     // map: url/hash templates for version pinning
 	Comments      any               `json:"##"`
+}
+
+// ResolveManifestPath returns the path to the saved manifest file in dir,
+// preferring scoop-manifest.json and falling back to legacy manifest.json.
+func ResolveManifestPath(dir string) string {
+	newPath := filepath.Join(dir, ManifestFilename)
+	if _, err := os.Stat(newPath); err == nil {
+		return newPath
+	}
+	legacyPath := filepath.Join(dir, LegacyManifestFilename)
+	if _, err := os.Stat(legacyPath); err == nil {
+		return legacyPath
+	}
+	return newPath
+}
+
+// ReadManifestFromDir reads a saved manifest from dir, preferring
+// scoop-manifest.json and falling back to legacy manifest.json only if missing.
+func ReadManifestFromDir(dir string) (*Manifest, string, error) {
+	newPath := filepath.Join(dir, ManifestFilename)
+	m, err := ReadManifest(newPath)
+	if err == nil || !errors.Is(err, os.ErrNotExist) {
+		return m, newPath, err
+	}
+	legacyPath := filepath.Join(dir, LegacyManifestFilename)
+	m, err = ReadManifest(legacyPath)
+	return m, legacyPath, err
 }
 
 // ReadManifest reads and parses a Scoop manifest JSON file from disk.

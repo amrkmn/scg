@@ -74,17 +74,19 @@ func (s *UninstallService) UninstallSingle(appInput string, opts UninstallOption
 	version := filepath.Base(versionDir)
 	result.Version = version
 
-	manifestPath := filepath.Join(versionDir, "manifest.json")
-	m, err := scoop.ReadManifest(manifestPath)
+	m, _, err := scoop.ReadManifestFromDir(versionDir)
 	if err != nil {
 		s.ctx.GetLogger().Warn(fmt.Sprintf("could not read manifest for %s: %v", appInput, err))
 		m = &scoop.Manifest{}
 	}
 
-	installInfoPath := filepath.Join(versionDir, "install.json")
 	arch := detectArch()
-	if info, err := scoop.ReadInstallInfo(installInfoPath); err == nil && info.Architecture != "" {
-		arch = info.Architecture
+	bucket := ""
+	if info, err := scoop.ReadInstallInfoFromDir(versionDir); err == nil {
+		if info.Architecture != "" {
+			arch = info.Architecture
+		}
+		bucket = info.Bucket
 	}
 
 	persistDir := filepath.Join(paths.Root, "persist", appInput)
@@ -94,6 +96,7 @@ func (s *UninstallService) UninstallSingle(appInput string, opts UninstallOption
 		currentLink, versionDir, version, arch, appInput,
 		persistDir, scoopDir, "", opts.Scope == scoop.ScopeGlobal,
 	)
+	envVars["bucket"] = bucket
 
 	logger := s.ctx.GetLogger()
 

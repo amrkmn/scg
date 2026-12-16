@@ -4,10 +4,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 
+	"go.noz.one/scg/internal/git"
+	"go.noz.one/scg/internal/install"
 	"go.noz.one/scg/internal/known"
 	"go.noz.one/scg/internal/scoop"
 )
@@ -17,6 +20,7 @@ type FoundManifest struct {
 	Source   string // "installed" or "bucket"
 	Scope    scoop.InstallScope
 	Bucket   string
+	URL      string
 	App      string
 	FilePath string
 	Manifest *scoop.Manifest
@@ -60,22 +64,23 @@ func (s *ManifestService) FindAllManifests(input string) []FoundManifest {
 		if err != nil {
 			continue
 		}
-		mPath := filepath.Join(resolved, "manifest.json")
-		m, err := scoop.ReadManifest(mPath)
+		m, mPath, err := scoop.ReadManifestFromDir(resolved)
 		if err != nil {
 			continue
 		}
 
-		// Determine bucket from install.json.
-		var bucket string
-		if info, err := scoop.ReadInstallInfo(filepath.Join(resolved, "install.json")); err == nil {
+		// Determine bucket/url from scoop-install.json (falling back to install.json).
+		var bucket, url string
+		if info, err := scoop.ReadInstallInfoFromDir(resolved); err == nil {
 			bucket = info.Bucket
+			url = info.URL
 		}
 
 		results = append(results, FoundManifest{
 			Source:   "installed",
 			Scope:    paths.Scope,
 			Bucket:   bucket,
+			URL:      url,
 			App:      appName,
 			FilePath: mPath,
 			Manifest: m,
@@ -145,6 +150,119 @@ func (s *ManifestService) FindManifestPair(input string) (installed, bucket *Fou
 		bucket = bucketCandidates[0]
 	}
 	return
+}
+
+// ResolveVersionManifest resolves a manifest for an explicit version request (`app@version`),
+// checking bucket HEAD, bucket Git history (when use_git_history is enabled), and finally
+// autoupdate template generation. It returns the resolved manifest, raw JSON bytes (when read
+// from Git history), whether the manifest is pinned (differs from bucket HEAD), and any error.
+func (s *ManifestService) ResolveVersionManifest(bucket *FoundManifest, appName, version string, scope scoop.InstallScope, proxy string) (*scoop.Manifest, []byte, bool, error) {
+	if bucket == nil || bucket.Manifest == nil {
+		return nil, nil, false, fmt.Errorf("bucket manifest is nil")
+	}
+	if bucket.Manifest.Version == version {
+		return bucket.Manifest, nil, false, nil
+	}
+
+	if m, raw, ok := s.FindHistoricalManifestInGit(bucket, version); ok {
+		s.ctx.GetLogger().Info(fmt.Sprintf("Found historical manifest for '%s' (%s) in bucket git history", appName, version))
+		return m, raw, true, nil
+	}
+
+	generated, err := install.GenerateManifestForVersion(bucket.Manifest, appName, version, scope, proxy, s.ctx.GetVerbose())
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("version %q not found in manifest for %q: %w", version, appName, err)
+	}
+	return generated, nil, true, nil
+}
+
+// FindHistoricalManifestInGit searches the bucket's Git history for an earlier manifest
+// version matching requestedVersion, mirroring Scoop v0.6.0's Find-HistoricalManifestInGit.
+func (s *ManifestService) FindHistoricalManifestInGit(bucket *FoundManifest, requestedVersion string) (*scoop.Manifest, []byte, bool) {
+	if bucket == nil || bucket.Bucket == "" || bucket.FilePath == "" || requestedVersion == "" {
+		return nil, nil, false
+	}
+
+	if val, ok := NewConfigService(s.ctx).Get("use_git_history"); ok && !configBool(val, true) {
+		return nil, nil, false
+	}
+
+	bucketRoot := filepath.Join(scoop.ResolvePaths(bucket.Scope).Buckets, bucket.Bucket)
+	if !git.IsGitRepo(bucketRoot) {
+		return nil, nil, false
+	}
+
+	relPath, err := filepath.Rel(bucketRoot, bucket.FilePath)
+	if err != nil || strings.HasPrefix(relPath, "..") {
+		return nil, nil, false
+	}
+	relPath = filepath.ToSlash(relPath)
+
+	candidatePaths := []string{relPath}
+	if strings.HasPrefix(relPath, "bucket/") {
+		candidatePaths = append(candidatePaths, strings.TrimPrefix(relPath, "bucket/"))
+	}
+
+	tryReadVersionAtRef := func(ref string) (*scoop.Manifest, []byte, bool) {
+		for _, p := range candidatePaths {
+			data, err := git.ShowFileAtRef(bucketRoot, ref, p)
+			if err != nil {
+				continue
+			}
+			m, err := scoop.ParseManifestBytes(data)
+			if err == nil && m.Version == requestedVersion {
+				return m, data, true
+			}
+		}
+		return nil, nil, false
+	}
+
+	// HEAD fast-path.
+	if m, data, ok := tryReadVersionAtRef("HEAD"); ok {
+		return m, data, true
+	}
+
+	// Pickaxe -G regex search; falls back to -S literal search.
+	const maxCommits = 5
+	pattern := "version.: ." + regexp.QuoteMeta(requestedVersion) + "[^a-zA-Z0-9._+-]"
+	commits, _ := git.LogCommitsForPathRegex(bucketRoot, relPath, pattern, maxCommits)
+	if len(commits) == 0 {
+		commits, _ = git.LogCommitsForPathString(bucketRoot, relPath, requestedVersion, maxCommits)
+	}
+
+	for _, h := range commits {
+		for _, spec := range []string{h + "^", h} {
+			if m, data, ok := tryReadVersionAtRef(spec); ok {
+				return m, data, true
+			}
+		}
+	}
+
+	return nil, nil, false
+}
+
+func configBool(v any, defaultValue bool) bool {
+	switch val := v.(type) {
+	case bool:
+		return val
+	case string:
+		switch strings.ToLower(strings.TrimSpace(val)) {
+		case "true":
+			return true
+		case "false":
+			return false
+		default:
+			return defaultValue
+		}
+	case float64:
+		return val != 0
+	case int:
+		return val != 0
+	case int64:
+		return val != 0
+	default:
+		return defaultValue
+	}
 }
 
 func bucketRank(name string) int {

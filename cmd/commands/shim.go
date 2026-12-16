@@ -586,8 +586,8 @@ func resolveShimOrPath(name string, global bool) (string, error) {
 					parts := strings.SplitN(line, "=", 2)
 					if len(parts) == 2 {
 						target := strings.Trim(strings.TrimSpace(parts[1]), `"`)
-						if _, err := os.Stat(target); err == nil {
-							return target, nil
+						if resolved, ok := install.ResolveShimTargetPath(target); ok {
+							return resolved, nil
 						}
 					}
 				}

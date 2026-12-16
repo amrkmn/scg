@@ -3,6 +3,7 @@ package scoop
 import (
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // InstallScope represents whether an app/bucket is installed for the current user or globally.
@@ -91,12 +92,30 @@ func ResolveCurrentDir(appName string, scope InstallScope) (string, error) {
 		return resolved, nil
 	}
 
-	manifestPath := filepath.Join(currentLink, "manifest.json")
-	if m, err := ReadManifest(manifestPath); err == nil && m.Version != "" {
+	if m, _, err := ReadManifestFromDir(currentLink); err == nil && m.Version != "" {
 		return filepath.Join(paths.Apps, appName, m.Version), nil
 	}
 
 	return "", os.ErrNotExist
+}
+
+// UserManifestsDir returns Scoop's workspace directory (<user-root>\workspace)
+// where pinned/generated manifests are stored.
+func UserManifestsDir() string {
+	return filepath.Join(ResolvePaths(ScopeUser).Root, "workspace")
+}
+
+// UserManifestPath returns the expected workspace manifest path for appName.
+func UserManifestPath(appName string) string {
+	return filepath.Join(UserManifestsDir(), appName+".json")
+}
+
+// IsUserManifest reports whether manifestURL points to Scoop's generated workspace manifest for appName.
+func IsUserManifest(appName, manifestURL string) bool {
+	if appName == "" || manifestURL == "" {
+		return false
+	}
+	return strings.EqualFold(filepath.Clean(manifestURL), filepath.Clean(UserManifestPath(appName)))
 }
 
 // ResolveCurrentVersion resolves the current version string for an installed app.

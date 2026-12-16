@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -29,6 +30,7 @@ type DownloadManager struct {
 
 type aria2Config struct {
 	Enabled                bool
+	FallbackEnabled        bool
 	RetryWait              int
 	Split                  int
 	MaxConnectionPerServer int
@@ -36,6 +38,21 @@ type aria2Config struct {
 	Options                []string
 	Proxy                  string
 }
+
+var (
+	findAria2Func         = FindAria2
+	downloadWithAria2Func = func(dm *DownloadManager, aria2Path, destPath, downloadURL, proxy string, cfg aria2Config) (*DownloadResult, error) {
+		return dm.downloadWithAria2(aria2Path, destPath, downloadURL, proxy, cfg)
+	}
+
+	aria2ProxyPasswdSingleRe = regexp.MustCompile(`--all-proxy-passwd='[^']*'`)
+	aria2ProxyPasswdDoubleRe = regexp.MustCompile(`--all-proxy-passwd="[^"]*"`)
+	aria2ProxyPasswdPlainRe  = regexp.MustCompile(`--all-proxy-passwd=[^\s'"]+`)
+	aria2AllProxyCredsRe     = regexp.MustCompile(`(--all-proxy=(?:'|")?)[^\s/@'"]+@`)
+	aria2URLCredsRe          = regexp.MustCompile(`(?i)((?:https?|ftp|socks\d*)://)[^\s/@'"]+@`)
+	aria2CookieHeaderRe      = regexp.MustCompile(`(?i)(Cookie:\s*)[^\r\n'"]+`)
+	aria2URLQueryRe          = regexp.MustCompile(`(?i)((?:https?|ftp)://[^\s?'"#]+)\?[^\s'"#]*`)
+)
 
 // NewDownloadManager creates a DownloadManager for the given scope.
 func NewDownloadManager(scope scoop.InstallScope, verbose bool) *DownloadManager {
@@ -188,10 +205,13 @@ func (dm *DownloadManager) Download(app, version, downloadURL string, useCache b
 
 	// Try aria2 first if enabled by config.
 	if cfg.Enabled {
-		if aria2Path, err := FindAria2(); err == nil {
-			result, err := dm.downloadWithAria2(aria2Path, cachePath, downloadURL, proxy, cfg)
+		if aria2Path, err := findAria2Func(); err == nil {
+			result, err := downloadWithAria2Func(dm, aria2Path, cachePath, downloadURL, proxy, cfg)
 			if err == nil {
 				return result, nil
+			}
+			if !cfg.FallbackEnabled {
+				return nil, fmt.Errorf("download via aria2 failed (aria2-fallback-enabled is false): %w", err)
 			}
 			if dm.verbose {
 				_, _ = fmt.Fprintln(os.Stderr, ui.WarnLine("aria2 failed; falling back to HTTP: "+err.Error()))
@@ -224,14 +244,72 @@ func (dm *DownloadManager) Download(app, version, downloadURL string, useCache b
 func loadAria2Config() aria2Config {
 	cfg := loadScoopConfig()
 	return aria2Config{
-		Enabled:                boolFromConfig(cfg["aria2-enabled"], true),
-		RetryWait:              intFromConfig(cfg["aria2-retry-wait"], 2),
-		Split:                  intFromConfig(cfg["aria2-split"], 5),
-		MaxConnectionPerServer: intFromConfig(cfg["aria2-max-connection-per-server"], 5),
-		MinSplitSize:           stringFromConfig(cfg["aria2-min-split-size"], "5M"),
-		Options:                stringSliceFromConfig(cfg["aria2-options"]),
-		Proxy:                  stringFromConfig(cfg["proxy"], ""),
+		Enabled:                boolFromConfig(configValue(cfg, "aria2-enabled"), true),
+		FallbackEnabled:        boolFromConfig(configValue(cfg, "aria2-fallback-enabled"), true),
+		RetryWait:              intFromConfig(configValue(cfg, "aria2-retry-wait"), 2),
+		Split:                  intFromConfig(configValue(cfg, "aria2-split"), 5),
+		MaxConnectionPerServer: intFromConfig(configValue(cfg, "aria2-max-connection-per-server"), 5),
+		MinSplitSize:           stringFromConfig(configValue(cfg, "aria2-min-split-size"), "5M"),
+		Options:                stringSliceFromConfig(configValue(cfg, "aria2-options")),
+		Proxy:                  stringFromConfig(configValue(cfg, "proxy"), ""),
 	}
+}
+
+func configValue(cfg map[string]any, key string) any {
+	if v, ok := cfg[key]; ok {
+		return v
+	}
+	for k, v := range cfg {
+		if strings.EqualFold(k, key) {
+			return v
+		}
+	}
+	return nil
+}
+
+// GitHubToken returns the GitHub API token checking Scoop v0.6.0's priority order:
+// SCOOP_GH_TOKEN -> config gh_token -> GH_TOKEN -> GITHUB_TOKEN.
+func GitHubToken() string {
+	candidates := []string{
+		os.Getenv("SCOOP_GH_TOKEN"),
+		stringFromConfig(configValue(loadScoopConfig(), "gh_token"), ""),
+		os.Getenv("GH_TOKEN"),
+		os.Getenv("GITHUB_TOKEN"),
+	}
+	for _, c := range candidates {
+		if token := strings.TrimSpace(c); token != "" {
+			return token
+		}
+	}
+	return ""
+}
+
+func isGitHubAPIURL(rawURL string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawURL)), "https://api.github.com/")
+}
+
+func applyGitHubAPIHeaders(req *http.Request) {
+	if req == nil || req.URL == nil || !isGitHubAPIURL(req.URL.String()) {
+		return
+	}
+	if token := GitHubToken(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	}
+}
+
+func redactAria2Diagnostic(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = aria2ProxyPasswdSingleRe.ReplaceAllString(s, "--all-proxy-passwd='***'")
+	s = aria2ProxyPasswdDoubleRe.ReplaceAllString(s, `--all-proxy-passwd="***"`)
+	s = aria2ProxyPasswdPlainRe.ReplaceAllString(s, "--all-proxy-passwd=***")
+	s = aria2AllProxyCredsRe.ReplaceAllString(s, "${1}***@")
+	s = aria2URLCredsRe.ReplaceAllString(s, "${1}***@")
+	s = aria2CookieHeaderRe.ReplaceAllString(s, "${1}***")
+	s = aria2URLQueryRe.ReplaceAllString(s, "${1}?***")
+	return s
 }
 
 func loadScoopConfig() map[string]any {
@@ -468,7 +546,7 @@ func (dm *DownloadManager) downloadWithAria2(aria2Path, destPath, downloadURL, p
 	cmd.Stderr = out
 	err := cmd.Run()
 	if err != nil {
-		return nil, fmt.Errorf("aria2 failed: %w\n%s", err, strings.TrimSpace(out.RawOutput()))
+		return nil, fmt.Errorf("aria2 failed: %w\n%s", err, redactAria2Diagnostic(strings.TrimSpace(out.RawOutput())))
 	}
 	out.finishProgressLine()
 	printAria2Summary(out.RawOutput())

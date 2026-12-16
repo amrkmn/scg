@@ -118,3 +118,38 @@ func TestLooksLikeTar(t *testing.T) {
 		t.Fatalf("looksLikeTar(notTar) = true, want false")
 	}
 }
+
+func TestIsPathInDir(t *testing.T) {
+	base := t.TempDir()
+	tests := []struct {
+		name   string
+		dir    string
+		target string
+		want   bool
+	}{
+		{"equal dir", base, base, true},
+		{"direct child", base, filepath.Join(base, "bin", "app.exe"), true},
+		{"case-insensitive child", base, strings.ToUpper(filepath.Join(base, "sub")), true},
+		{"sibling prefix", filepath.Join(base, "app"), filepath.Join(base, "app-other", "file.txt"), false},
+		{"parent traversal", base, filepath.Join(base, "..", "escape"), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsPathInDir(tt.dir, tt.target); got != tt.want {
+				t.Errorf("IsPathInDir(%q, %q) = %v, want %v", tt.dir, tt.target, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFlattenExtractDirRejectsEscape(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "dest")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := FlattenExtractDir(dest, `..\outside`)
+	if err == nil || !strings.Contains(err.Error(), "escapes") {
+		t.Fatalf("expected escape error, got: %v", err)
+	}
+}

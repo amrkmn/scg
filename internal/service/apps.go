@@ -46,6 +46,7 @@ type InstalledApp struct {
 	CurrentPath string
 	Version     string
 	Bucket      string
+	URL         string
 	Updated     time.Time
 	Held        bool
 }
@@ -163,9 +164,9 @@ func (s *AppsService) GetInstalledApp(name string, scope scoop.InstallScope) (*I
 		Version:     filepath.Base(resolved),
 	}
 
-	installPath := filepath.Join(resolved, "install.json")
-	if info, err := scoop.ReadInstallInfo(installPath); err == nil {
+	if info, err := scoop.ReadInstallInfoFromDir(resolved); err == nil {
 		app.Bucket = info.Bucket
+		app.URL = info.URL
 		app.Held = info.Hold
 	}
 
@@ -185,17 +186,17 @@ func (s *AppsService) SetHold(name string, scope scoop.InstallScope, hold bool) 
 		return err
 	}
 
-	installPath := filepath.Join(resolved, "install.json")
-	info, err := scoop.ReadInstallInfo(installPath)
+	info, err := scoop.ReadInstallInfoFromDir(resolved)
 	if err != nil {
 		return err
 	}
 
-	info.Hold = hold
+	installPath := filepath.Join(resolved, scoop.InstallInfoFilename)
 	return install.WriteInstallInfo(installPath, &install.InstallInfo{
 		Architecture: info.Architecture,
 		Bucket:       info.Bucket,
 		Hold:         hold,
+		URL:          info.URL,
 	})
 }
 
@@ -248,10 +249,10 @@ func readAppInfo(name string, paths scoop.ScoopPaths) (InstalledApp, error) {
 	app.CurrentPath = resolved
 	app.Version = filepath.Base(resolved)
 
-	// Read install.json.
-	installPath := filepath.Join(resolved, "install.json")
-	if info, err := scoop.ReadInstallInfo(installPath); err == nil {
+	// Read scoop-install.json (falling back to legacy install.json).
+	if info, err := scoop.ReadInstallInfoFromDir(resolved); err == nil {
 		app.Bucket = info.Bucket
+		app.URL = info.URL
 		app.Held = info.Hold
 	}
 

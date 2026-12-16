@@ -92,11 +92,11 @@ func downloadOne(ctx *app.Context, dm *install.DownloadManager, input, arch stri
 		return fmt.Errorf("manifest doesn't specify a version")
 	}
 	if version != "" && manifest.Version != version {
-		generated, err := install.GenerateManifestForVersion(manifest, appName, version, scope, proxy, ctx.GetVerbose())
+		resolved, _, _, err := ctx.Services.Manifests.ResolveVersionManifest(bucket, appName, version, scope, proxy)
 		if err != nil {
-			return fmt.Errorf("version %q not found in manifest for %q: %w", version, appName, err)
+			return err
 		}
-		manifest = generated
+		manifest = resolved
 	}
 
 	urls, err := resolveDownloadURLs(manifest, arch)

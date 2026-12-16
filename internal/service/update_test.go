@@ -1,6 +1,8 @@
 package service
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -65,4 +67,77 @@ func appNames(apps []InstalledApp) []string {
 		names = append(names, app.Name)
 	}
 	return names
+}
+
+func TestResolveUpdateManifest_PinBreakingAndLocalManifest(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("USERPROFILE", tmpHome)
+
+	bucketDir := filepath.Join(tmpHome, "scoop", "buckets", "main", "bucket")
+	if err := os.MkdirAll(bucketDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bucketDir, "demo.json"), []byte(`{"version":"2.0.0"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	userManifestPath := scoop.UserManifestPath("demo")
+	if err := os.MkdirAll(filepath.Dir(userManifestPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(userManifestPath, []byte(`{"version":"1.0.0"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	localManifestPath := filepath.Join(tmpHome, "local-demo.json")
+	if err := os.WriteFile(localManifestPath, []byte(`{"version":"1.5.0"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewUpdateService(noopAppContext{})
+
+	t.Run("non-forced update keeps pin", func(t *testing.T) {
+		m, bucketName, url, err := svc.resolveUpdateManifest(InstalledApp{
+			Name:    "demo",
+			Scope:   scoop.ScopeUser,
+			Version: "1.0.0",
+			URL:     userManifestPath,
+		}, false)
+		if err != nil {
+			t.Fatalf("resolveUpdateManifest error: %v", err)
+		}
+		if m.Version != "1.0.0" || bucketName != "" || url != userManifestPath {
+			t.Fatalf("got (ver=%q, bucket=%q, url=%q), want (1.0.0, '', %q)", m.Version, bucketName, url, userManifestPath)
+		}
+	})
+
+	t.Run("forced update breaks pin to bucket HEAD", func(t *testing.T) {
+		m, bucketName, url, err := svc.resolveUpdateManifest(InstalledApp{
+			Name:    "demo",
+			Scope:   scoop.ScopeUser,
+			Version: "1.0.0",
+			URL:     userManifestPath,
+		}, true)
+		if err != nil {
+			t.Fatalf("resolveUpdateManifest error: %v", err)
+		}
+		if m.Version != "2.0.0" || bucketName != "main" || url != "" {
+			t.Fatalf("got (ver=%q, bucket=%q, url=%q), want (2.0.0, 'main', '')", m.Version, bucketName, url)
+		}
+	})
+
+	t.Run("local manifest path update reads local file", func(t *testing.T) {
+		m, bucketName, url, err := svc.resolveUpdateManifest(InstalledApp{
+			Name:    "local-demo",
+			Scope:   scoop.ScopeUser,
+			Version: "1.0.0",
+			URL:     localManifestPath,
+		}, false)
+		if err != nil {
+			t.Fatalf("resolveUpdateManifest error: %v", err)
+		}
+		if m.Version != "1.5.0" || bucketName != "" || url != localManifestPath {
+			t.Fatalf("got (ver=%q, bucket=%q, url=%q), want (1.5.0, '', %q)", m.Version, bucketName, url, localManifestPath)
+		}
+	})
 }

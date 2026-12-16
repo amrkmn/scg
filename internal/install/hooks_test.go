@@ -532,3 +532,73 @@ func runPowerShellHookScript(t *testing.T, envVars map[string]string, script str
 	err := cmd.Run()
 	return stdout.String(), stderr.String(), err
 }
+
+func TestHookEnvIncludesBucketVar(t *testing.T) {
+	env := SetupHookEnvVars(`C:\apps\tool\1.0`, `C:\apps\tool\1.0`, "1.0", "64bit", "tool", `C:\persist\tool`, `C:\Users\me\scoop`, "tool.zip", false)
+	if _, ok := env["bucket"]; !ok {
+		t.Fatal("SetupHookEnvVars missing 'bucket' key")
+	}
+	env["bucket"] = "extras"
+
+	prelude := buildHookPrelude(env)
+	for _, want := range []string{
+		"$env:bucket = 'extras'",
+		"Set-Variable -Name 'bucket' -Value 'extras'",
+	} {
+		if !strings.Contains(prelude, want) {
+			t.Fatalf("prelude missing %q", want)
+		}
+	}
+}
+
+func TestRunInstallerFileRejectsEscape(t *testing.T) {
+	appDir := filepath.Join(t.TempDir(), "app")
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := runInstallerFile("installer", appDir, `..\evil.exe`, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "outside app directory") {
+		t.Fatalf("expected outside app directory error, got: %v", err)
+	}
+}
+
+func TestGetHelperPathDarkPriority(t *testing.T) {
+	if FindPowerShell() == "" {
+		t.Skip("PowerShell not available")
+	}
+
+	tmpHome := t.TempDir()
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("PATH", "")
+
+	darkExe := filepath.Join(tmpHome, "apps", "dark", "current", "dark.exe")
+	wixExe := filepath.Join(tmpHome, "apps", "wixtoolset", "current", "wix.exe")
+	for _, p := range []string{darkExe, wixExe} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(""), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	env := map[string]string{"scoopdir": tmpHome}
+	stdout, stderr, err := runPowerShellHookScript(t, env, `Write-Output "DARK=$(Get-HelperPath -Helper Dark)"`)
+	if err != nil {
+		t.Fatalf("script failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "DARK="+darkExe) {
+		t.Fatalf("expected dark.exe priority, got stdout:\n%s", stdout)
+	}
+
+	if err := os.Remove(darkExe); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err = runPowerShellHookScript(t, env, `Write-Output "DARK=$(Get-HelperPath -Helper Dark)"`)
+	if err != nil {
+		t.Fatalf("script failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "DARK="+wixExe) {
+		t.Fatalf("expected wix.exe fallback, got stdout:\n%s", stdout)
+	}
+}

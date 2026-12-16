@@ -159,7 +159,19 @@ func (s *InstallService) InstallSingle(appInput string, opts InstallOptions) Ins
 		}
 	}
 
-	return s.installCore(m, appName, bucketName, appInput, arch, opts)
+	return s.installCore(m, appName, bucketName, "", appInput, arch, opts)
+}
+
+// InstallManifest installs an app from an already-resolved manifest and optional bucket/URL metadata.
+func (s *InstallService) InstallManifest(m *scoop.Manifest, appName, bucketName, manifestURL string, opts InstallOptions) InstallResult {
+	arch := opts.Arch
+	if arch == "" {
+		arch = detectArch()
+	}
+	if opts.Scope == "" {
+		opts.Scope = scoop.ScopeUser
+	}
+	return s.installCore(m, appName, bucketName, manifestURL, appName, arch, opts)
 }
 
 // InstallFromURL downloads a manifest from a URL and installs the app.
@@ -173,6 +185,11 @@ func (s *InstallService) InstallFromURL(manifestURL string, opts InstallOptions)
 		return result
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		result.Error = fmt.Errorf("failed to download manifest: HTTP %d: %s", resp.StatusCode, resp.Status)
+		return result
+	}
 
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -194,7 +211,7 @@ func (s *InstallService) InstallFromURL(manifestURL string, opts InstallOptions)
 		opts.Scope = scoop.ScopeUser
 	}
 
-	return s.installCore(m, appName, "[url]", appName, arch, opts)
+	return s.installCore(m, appName, "", manifestURL, appName, arch, opts)
 }
 
 // InstallFromFile reads a manifest from a local file and installs the app.
@@ -202,7 +219,12 @@ func (s *InstallService) InstallFromFile(filePath string, opts InstallOptions) I
 	appName := appNameFromURLOrPath(filePath)
 	result := InstallResult{App: appName}
 
-	m, err := scoop.ReadManifest(filePath)
+	absPath, err := filepath.Abs(filePath)
+	if err != nil {
+		absPath = filePath
+	}
+
+	m, err := scoop.ReadManifest(absPath)
 	if err != nil {
 		result.Error = fmt.Errorf("failed to read manifest: %w", err)
 		return result
@@ -216,7 +238,7 @@ func (s *InstallService) InstallFromFile(filePath string, opts InstallOptions) I
 		opts.Scope = scoop.ScopeUser
 	}
 
-	return s.installCore(m, appName, "[file]", appName, arch, opts)
+	return s.installCore(m, appName, "", absPath, appName, arch, opts)
 }
 
 // InstallWithVersion installs a specific version of an app from a bucket manifest.
@@ -234,18 +256,6 @@ func (s *InstallService) InstallWithVersion(appInput, version string, opts Insta
 		return result
 	}
 
-	m := bucket.Manifest
-	if m.Version != version {
-		// Generate a manifest for the pinned version using the autoupdate template
-		// (Scoop-compatible); apps without autoupdate cannot be pinned.
-		generated, err := install.GenerateManifestForVersion(m, appName, version, opts.Scope, opts.Proxy, s.ctx.GetVerbose())
-		if err != nil {
-			result.Error = fmt.Errorf("version %q not found in manifest for %q: %w", version, appName, err)
-			return result
-		}
-		m = generated
-	}
-
 	arch := opts.Arch
 	if arch == "" {
 		arch = detectArch()
@@ -254,17 +264,55 @@ func (s *InstallService) InstallWithVersion(appInput, version string, opts Insta
 		opts.Scope = scoop.ScopeUser
 	}
 
-	return s.installCore(m, appName, bucket.Bucket, appName, arch, opts)
+	m, rawBytes, isPinned, err := s.manifests.ResolveVersionManifest(bucket, appName, version, opts.Scope, opts.Proxy)
+	if err != nil {
+		result.Error = err
+		return result
+	}
+
+	bucketName := bucket.Bucket
+	manifestURL := ""
+	if isPinned {
+		userManifestPath := scoop.UserManifestPath(appName)
+		if !opts.DryRun {
+			if err := os.MkdirAll(scoop.UserManifestsDir(), 0o755); err != nil {
+				result.Error = fmt.Errorf("failed to create workspace directory: %w", err)
+				return result
+			}
+			if len(rawBytes) > 0 {
+				if err := os.WriteFile(userManifestPath, rawBytes, 0o644); err != nil {
+					result.Error = fmt.Errorf("failed to save pinned manifest: %w", err)
+					return result
+				}
+			} else if err := install.WriteManifest(userManifestPath, m); err != nil {
+				result.Error = fmt.Errorf("failed to save pinned manifest: %w", err)
+				return result
+			}
+		}
+		bucketName = ""
+		manifestURL = userManifestPath
+	}
+
+	return s.installCore(m, appName, bucketName, manifestURL, appName, arch, opts)
 }
 
 // installCore performs the full install flow given a resolved manifest.
-func (s *InstallService) installCore(m *scoop.Manifest, appName, bucketName, displayName, arch string, opts InstallOptions) InstallResult {
+func (s *InstallService) installCore(m *scoop.Manifest, appName, bucketName, manifestURL, displayName, arch string, opts InstallOptions) InstallResult {
 	result := InstallResult{App: displayName, Version: m.Version}
 
 	if opts.AsDependencyFlow {
 		s.ctx.GetLogger().Header(fmt.Sprintf("Installing dependency %s", appName))
 	} else {
-		s.ctx.GetLogger().Header(fmt.Sprintf("Installing %s %s [%s] from %s", displayName, m.Version, arch, bucketName))
+		sourceDesc := ""
+		switch {
+		case bucketName != "":
+			sourceDesc = " from " + bucketName
+		case scoop.IsUserManifest(appName, manifestURL):
+			sourceDesc = " from generated manifest"
+		case manifestURL != "":
+			sourceDesc = " from " + manifestURL
+		}
+		s.ctx.GetLogger().Header(fmt.Sprintf("Installing %s %s [%s]%s", displayName, m.Version, arch, sourceDesc))
 	}
 
 	// Check for running processes (simplified - just warn).
@@ -385,6 +433,7 @@ func (s *InstallService) installCore(m *scoop.Manifest, appName, bucketName, dis
 		downloadFile, // fname
 		opts.Scope == scoop.ScopeGlobal,
 	)
+	preHookEnv["bucket"] = bucketName
 	expandedEnvVars := install.SetupHookEnvVars(
 		currentLink,  // dir (current junction)
 		versionDir,   // original_dir (version-specific)
@@ -396,6 +445,7 @@ func (s *InstallService) installCore(m *scoop.Manifest, appName, bucketName, dis
 		downloadFile, // fname
 		opts.Scope == scoop.ScopeGlobal,
 	)
+	expandedEnvVars["bucket"] = bucketName
 	envVars = install.ExpandEnvSetVars(envVars, expandedEnvVars)
 
 	// Verify hash (unless --skip).
@@ -464,6 +514,10 @@ func (s *InstallService) installCore(m *scoop.Manifest, appName, bucketName, dis
 	// Handle extract_to: move extracted contents into a subdirectory.
 	if et := getArchString(m, "extract_to", arch); et != "" {
 		targetDir := filepath.Join(versionDir, et)
+		if !install.IsPathInDir(versionDir, targetDir) {
+			result.Error = fmt.Errorf("extract_to %q escapes %s", et, versionDir)
+			return result
+		}
 		if opts.DryRun {
 			logger.Dry("extract_to", displayPath(targetDir))
 		} else {
@@ -654,22 +708,23 @@ func (s *InstallService) installCore(m *scoop.Manifest, appName, bucketName, dis
 		}
 	}
 
-	// Save install.json.
+	// Save scoop-install.json and scoop-manifest.json.
 	logger.Header("Saving metadata")
 	if opts.DryRun {
-		logger.Dry("metadata", "install.json and manifest.json")
+		logger.Dry("metadata", scoop.InstallInfoFilename+" and "+scoop.ManifestFilename)
 	} else {
 		info := &install.InstallInfo{
 			Architecture: arch,
 			Bucket:       bucketName,
+			URL:          manifestURL,
 		}
-		if err := install.WriteInstallInfo(filepath.Join(versionDir, "install.json"), info); err != nil {
-			s.ctx.GetLogger().Warn(fmt.Sprintf("failed to save install.json: %v", err))
+		if err := install.WriteInstallInfo(filepath.Join(versionDir, scoop.InstallInfoFilename), info); err != nil {
+			s.ctx.GetLogger().Warn(fmt.Sprintf("failed to save %s: %v", scoop.InstallInfoFilename, err))
 		}
 
-		// Save manifest.json.
-		if err := install.WriteManifest(filepath.Join(versionDir, "manifest.json"), m); err != nil {
-			s.ctx.GetLogger().Warn(fmt.Sprintf("failed to save manifest.json: %v", err))
+		// Save scoop-manifest.json.
+		if err := install.WriteManifest(filepath.Join(versionDir, scoop.ManifestFilename), m); err != nil {
+			s.ctx.GetLogger().Warn(fmt.Sprintf("failed to save %s: %v", scoop.ManifestFilename, err))
 		}
 	}
 

@@ -174,6 +174,7 @@ The following variables are available in hook scripts both as PowerShell variabl
 | `$architecture` | Target architecture (e.g. `64bit`) |
 | `$arch` | Legacy alias for `$architecture` |
 | `$app` | App name |
+| `$bucket` | Bucket name the app is installed from (empty for URL/file/pinned installs) |
 | `$fname` | Download filename of the first URL |
 | `$scoopdir` | Scoop root directory |
 | `$cachedir` | Scoop cache directory |
