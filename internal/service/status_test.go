@@ -1,6 +1,12 @@
 package service
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"go.noz.one/scg/internal/scoop"
+)
 
 func TestParseVersionString(t *testing.T) {
 	tests := []struct {
@@ -102,4 +108,65 @@ func TestToStringSlice(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestStatusFindLatestVersion_PinsAndLocalManifest(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("USERPROFILE", tmpHome)
+
+	bucketManifestDir := filepath.Join(tmpHome, "scoop", "buckets", "main", "bucket")
+	if err := os.MkdirAll(bucketManifestDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bucketManifestDir, "demo.json"), []byte(`{"version":"2.0.0"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buckets := []BucketInfo{{Name: "main", ManifestDir: bucketManifestDir}}
+
+	userManifestPath := scoop.UserManifestPath("demo")
+	if err := os.MkdirAll(filepath.Dir(userManifestPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(userManifestPath, []byte(`{"version":"1.0.0"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	localManifestPath := filepath.Join(tmpHome, "custom-demo.json")
+	if err := os.WriteFile(localManifestPath, []byte(`{"version":"1.5.0"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewStatusService(noopAppContext{})
+
+	t.Run("pinned workspace manifest stays at pinned version", func(t *testing.T) {
+		res := svc.checkApp(InstalledApp{
+			Name:        "demo",
+			Scope:       scoop.ScopeUser,
+			CurrentPath: filepath.Join(tmpHome, "scoop", "apps", "demo", "1.0.0"),
+			Version:     "1.0.0",
+			URL:         userManifestPath,
+		}, buckets)
+		if res.Latest != "1.0.0" {
+			t.Fatalf("Latest = %q, want 1.0.0", res.Latest)
+		}
+		if res.Outdated {
+			t.Fatal("expected pinned app not to be marked outdated")
+		}
+	})
+
+	t.Run("local manifest path detects newer version in local file", func(t *testing.T) {
+		res := svc.checkApp(InstalledApp{
+			Name:        "custom-demo",
+			Scope:       scoop.ScopeUser,
+			CurrentPath: filepath.Join(tmpHome, "scoop", "apps", "custom-demo", "1.0.0"),
+			Version:     "1.0.0",
+			URL:         localManifestPath,
+		}, buckets)
+		if res.Latest != "1.5.0" {
+			t.Fatalf("Latest = %q, want 1.5.0", res.Latest)
+		}
+		if !res.Outdated {
+			t.Fatal("expected local manifest app to be marked outdated")
+		}
+	})
 }

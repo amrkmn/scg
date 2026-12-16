@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"go.noz.one/scg/internal/install"
 	"go.noz.one/scg/internal/scoop"
 )
 
@@ -94,8 +95,8 @@ func resolveShimTarget(shimPath string, paths scoop.ScoopPaths) string {
 				parts := strings.SplitN(line, "=", 2)
 				if len(parts) == 2 {
 					target := strings.Trim(strings.TrimSpace(parts[1]), `"`)
-					if _, err := os.Stat(target); err == nil {
-						return target
+					if resolved, ok := install.ResolveShimTargetPath(target); ok {
+						return resolved
 					}
 				}
 			}

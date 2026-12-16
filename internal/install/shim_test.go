@@ -195,11 +195,17 @@ func TestShimName(t *testing.T) {
 
 func writeSyntheticPE(t *testing.T, path string, magic, subsystem uint16) {
 	t.Helper()
+	writeSyntheticPEWithMachine(t, path, 0x8664, magic, subsystem)
+}
+
+func writeSyntheticPEWithMachine(t *testing.T, path string, machine, magic, subsystem uint16) {
+	t.Helper()
 	const eLfanew uint32 = 0x80
 	buf := make([]byte, eLfanew+peSubsystemOffset+2)
 	binary.LittleEndian.PutUint16(buf[0:2], peDOSSignature)
 	binary.LittleEndian.PutUint32(buf[peLfanewOffset:peLfanewOffset+4], eLfanew)
 	binary.LittleEndian.PutUint32(buf[eLfanew:eLfanew+4], peNTSignature)
+	binary.LittleEndian.PutUint16(buf[eLfanew+peMachineOffset:eLfanew+peMachineOffset+2], machine)
 	binary.LittleEndian.PutUint16(buf[eLfanew+peOptHeaderOffset:eLfanew+peOptHeaderOffset+2], magic)
 	binary.LittleEndian.PutUint16(buf[eLfanew+peSubsystemOffset:eLfanew+peSubsystemOffset+2], subsystem)
 	if err := os.WriteFile(path, buf, 0o755); err != nil {
@@ -361,5 +367,63 @@ func TestCreateSingleShimSubsystem(t *testing.T) {
 				t.Errorf("shim subsystem = %d, want %d", gotSub, tt.wantSubsystem)
 			}
 		})
+	}
+}
+
+func TestPEMachineAndWoW64PathRewrite(t *testing.T) {
+	dir := t.TempDir()
+	x86Exe := filepath.Join(dir, "x86.exe")
+	x64Exe := filepath.Join(dir, "x64.exe")
+	writeSyntheticPEWithMachine(t, x86Exe, imageFileMachineI386, peOptionalMagic32, imageSubsystemWindowsCUI)
+	writeSyntheticPEWithMachine(t, x64Exe, 0x8664, peOptionalMagic64, imageSubsystemWindowsCUI)
+
+	if m, ok := getPEMachine(x86Exe); !ok || m != imageFileMachineI386 {
+		t.Fatalf("getPEMachine(x86) = (%#x, %v), want (%#x, true)", m, ok, imageFileMachineI386)
+	}
+	if m, ok := getPEMachine(x64Exe); !ok || m != 0x8664 {
+		t.Fatalf("getPEMachine(x64) = (%#x, %v), want (0x8664, true)", m, ok)
+	}
+
+	tests := []struct {
+		name    string
+		target  string
+		machine uint16
+		is64    bool
+		want    string
+	}{
+		{"x86 shim rewrites System32 to Sysnative", `C:\Windows\System32\curl.exe`, imageFileMachineI386, true, `C:\Windows\Sysnative\curl.exe`},
+		{"x86 shim rewrites SysWOW64 case-insensitively", `c:\windows\syswow64\app.exe`, imageFileMachineI386, true, `C:\Windows\System32\app.exe`},
+		{"x86 shim ignores non-exact System32 prefix", `C:\Windows\System32Extra\app.exe`, imageFileMachineI386, true, `C:\Windows\System32Extra\app.exe`},
+		{"64-bit shim does not rewrite", `C:\Windows\System32\curl.exe`, 0x8664, true, `C:\Windows\System32\curl.exe`},
+		{"32-bit OS does not rewrite", `C:\Windows\System32\curl.exe`, imageFileMachineI386, false, `C:\Windows\System32\curl.exe`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := rewriteWoW64SystemPath(tt.target, tt.machine, tt.is64, `C:\Windows`); got != tt.want {
+				t.Errorf("rewriteWoW64SystemPath(%q) = %q, want %q", tt.target, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestResolveShimTargetPath_SysnativeFallback(t *testing.T) {
+	winRoot := t.TempDir()
+	sys32Exe := filepath.Join(winRoot, "System32", "curl.exe")
+	if err := os.MkdirAll(filepath.Dir(sys32Exe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sys32Exe, []byte("exe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sysnativePath := filepath.Join(winRoot, "Sysnative", "curl.exe")
+	resolved, ok := ResolveShimTargetPath(sysnativePath)
+	if !ok || resolved != sys32Exe {
+		t.Fatalf("ResolveShimTargetPath(%q) = (%q, %v), want (%q, true)", sysnativePath, resolved, ok, sys32Exe)
+	}
+
+	if _, ok := ResolveShimTargetPath(filepath.Join(winRoot, "Sysnative", "missing.exe")); ok {
+		t.Fatal("expected missing target to return false")
 	}
 }

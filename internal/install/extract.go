@@ -84,7 +84,7 @@ func (e *Extractor) extractZipNative(archivePath, destDir string) error {
 		targetPath := filepath.Join(destDir, f.Name)
 
 		// Security: prevent zip slip.
-		if !strings.HasPrefix(filepath.Clean(targetPath), filepath.Clean(destDir)+string(os.PathSeparator)) {
+		if !IsPathInDir(destDir, targetPath) {
 			return fmt.Errorf("zip slip detected: %s escapes destination", f.Name)
 		}
 
@@ -291,10 +291,35 @@ func extractZipFile(f *zip.File, targetPath string) error {
 	return err
 }
 
+// IsPathInDir reports whether target equals or resides inside dir.
+func IsPathInDir(dir, target string) bool {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	absDir = filepath.Clean(absDir)
+	absTarget = filepath.Clean(absTarget)
+	if strings.EqualFold(absTarget, absDir) {
+		return true
+	}
+	sep := string(os.PathSeparator)
+	if !strings.HasSuffix(absDir, sep) {
+		absDir += sep
+	}
+	return len(absTarget) > len(absDir) && strings.EqualFold(absTarget[:len(absDir)], absDir)
+}
+
 // FlattenExtractDir moves the contents of a subdirectory (extract_dir) to the parent directory.
 // This matches Scoop's extract_dir behavior: extract the archive, then flatten the subdirectory.
 func FlattenExtractDir(destDir, extractDir string) error {
 	srcDir := filepath.Join(destDir, extractDir)
+	if !IsPathInDir(destDir, srcDir) {
+		return fmt.Errorf("extract_dir %q escapes %s", extractDir, destDir)
+	}
 	fi, err := os.Stat(srcDir)
 	if err != nil {
 		if os.IsNotExist(err) {

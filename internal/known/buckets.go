@@ -5,13 +5,13 @@ var KnownBuckets = map[string]string{
 	"main":         "https://github.com/ScoopInstaller/Main",
 	"extras":       "https://github.com/ScoopInstaller/Extras",
 	"versions":     "https://github.com/ScoopInstaller/Versions",
-	"nirsoft":      "https://github.com/kodybrown/scoop-nirsoft",
-	"sysinternals": "https://github.com/niheaven/scoop-sysinternals",
+	"nirsoft":      "https://github.com/ScoopInstaller/Nirsoft",
+	"sysinternals": "https://github.com/ScoopInstaller/Sysinternals",
 	"php":          "https://github.com/ScoopInstaller/PHP",
 	"nerd-fonts":   "https://github.com/matthewjberger/scoop-nerd-fonts",
 	"nonportable":  "https://github.com/ScoopInstaller/Nonportable",
 	"java":         "https://github.com/ScoopInstaller/Java",
-	"games":        "https://github.com/Calinou/scoop-games",
+	"games":        "https://github.com/ScoopInstaller/Games",
 }
 
 // KnownBucket holds a bucket name and its source URL.

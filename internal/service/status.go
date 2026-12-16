@@ -1,10 +1,14 @@
 package service
 
 import (
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"go.noz.one/scg/internal/scoop"
 )
@@ -98,8 +102,17 @@ func (s *StatusService) checkApp(app InstalledApp, buckets []BucketInfo) AppStat
 	return result
 }
 
-// findLatestVersion searches all buckets for the highest available version of the app.
+// findLatestVersion searches all buckets for the highest available version of the app,
+// or reads app.URL directly when installed via a URL, local manifest, or pinned workspace manifest.
 func (s *StatusService) findLatestVersion(app InstalledApp, buckets []BucketInfo) (string, bool) {
+	if app.Bucket == "" && app.URL != "" {
+		m, err := readManifestFromURLOrPath(app.URL)
+		if err != nil || m.Version == "" {
+			return "", false
+		}
+		return m.Version, m.Deprecated != nil
+	}
+
 	var best string
 	deprecated := false
 
@@ -298,4 +311,29 @@ func ExistsInBuckets(appName string, buckets []BucketInfo) bool {
 		}
 	}
 	return false
+}
+
+func isRemoteManifestURL(source string) bool {
+	lower := strings.ToLower(strings.TrimSpace(source))
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+func readManifestFromURLOrPath(source string) (*scoop.Manifest, error) {
+	if isRemoteManifestURL(source) {
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, err := client.Get(source)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status)
+		}
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		return scoop.ParseManifestBytes(data)
+	}
+	return scoop.ReadManifest(source)
 }

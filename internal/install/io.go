@@ -5,12 +5,13 @@ import (
 	"os"
 )
 
-// InstallInfo represents the install.json file stored in each app's version directory.
-// Scoop's install.json only contains architecture and bucket.
+// InstallInfo represents the scoop-install.json (or legacy install.json) file
+// stored in each app's version directory.
 type InstallInfo struct {
 	Architecture string `json:"architecture"`
-	Bucket       string `json:"bucket"`
+	Bucket       string `json:"bucket,omitempty"`
 	Hold         bool   `json:"hold,omitempty"`
+	URL          string `json:"url,omitempty"`
 }
 
 // WriteInstallInfo writes an InstallInfo struct as JSON to the given path.

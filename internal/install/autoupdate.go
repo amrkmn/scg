@@ -37,8 +37,9 @@ var hashTemplateRegexes = map[string]string{
 const userAgent = "scg (+https://github.com/amrkmn/scg)"
 
 var (
-	base64ShapeRe = regexp.MustCompile(`^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$`)
-	hexOnlyRe     = regexp.MustCompile(`^[a-fA-F0-9]+$`)
+	base64ShapeRe      = regexp.MustCompile(`^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$`)
+	hexOnlyRe          = regexp.MustCompile(`^[a-fA-F0-9]+$`)
+	githubReleaseURLRe = regexp.MustCompile(`^https://github\.com/([^/]+)/([^/]+)/releases/download/[^/]+/[^/]+$`)
 )
 
 // VersionSubstitutions returns the version substitution variables for autoupdate
@@ -420,10 +421,14 @@ func hashForURL(appName, version, rawURL string, cfg map[string]any, scope scoop
 			mode = "extract"
 		}
 	}
+	if hashfileURL == "" && (mode == "" || mode == "github") && githubReleaseURLRe.MatchString(stripped) {
+		mode = "github"
+	}
 
 	hash := ""
 	var extractErr error
-	if mode == "extract" {
+	switch mode {
+	case "extract":
 		regex := ""
 		if cfg != nil {
 			if v, ok := cfg["find"].(string); ok {
@@ -433,6 +438,8 @@ func hashForURL(appName, version, rawURL string, cfg map[string]any, scope scoop
 			}
 		}
 		hash, extractErr = findHashInTextfile(hashfileURL, regex, vars, proxy)
+	case "github":
+		hash, extractErr = findHashInGitHub(rawURL, proxy)
 	}
 
 	// Fall back to computing the hash from the downloaded file (Scoop does the same when
@@ -614,7 +621,41 @@ func urlBasename(u string) string {
 	return u
 }
 
-// fetchURL downloads a URL (used for checksum files).
+// findHashInGitHub resolves a release asset's SHA256 digest from the GitHub Releases API,
+// matching Scoop v0.6.0's `github` hash mode.
+func findHashInGitHub(rawURL, proxy string) (string, error) {
+	originURL := stripFragment(rawURL)
+	m := githubReleaseURLRe.FindStringSubmatch(originURL)
+	if len(m) < 3 {
+		return "", nil
+	}
+	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases", m[1], m[2])
+	data, err := autoupdateFetchURL(apiURL, proxy)
+	if err != nil {
+		return "", err
+	}
+	var releases []struct {
+		Assets []struct {
+			BrowserDownloadURL string `json:"browser_download_url"`
+			Digest             string `json:"digest"`
+		} `json:"assets"`
+	}
+	if err := json.Unmarshal(data, &releases); err != nil {
+		return "", fmt.Errorf("failed to parse GitHub releases JSON: %w", err)
+	}
+	for _, rel := range releases {
+		for _, asset := range rel.Assets {
+			if asset.BrowserDownloadURL == originURL && asset.Digest != "" {
+				if formatted := formatHash(asset.Digest); formatted != "" {
+					return formatted, nil
+				}
+			}
+		}
+	}
+	return "", nil
+}
+
+// fetchURL downloads a URL (used for checksum files and GitHub API lookups).
 func fetchURL(target, proxy string) ([]byte, error) {
 	client := &http.Client{Timeout: 5 * time.Minute}
 	if proxy != "" {
@@ -629,6 +670,7 @@ func fetchURL(target, proxy string) ([]byte, error) {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", userAgent)
+	applyGitHubAPIHeaders(req)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

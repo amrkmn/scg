@@ -108,15 +108,17 @@ func (s *ResetService) ResetSingle(input string, opts ResetOptions) ResetResult 
 	result.Version = version
 
 	versionDir := filepath.Join(appDir, version)
-	manifestPath := filepath.Join(versionDir, "manifest.json")
-	m, err := scoop.ReadManifest(manifestPath)
+	m, _, err := scoop.ReadManifestFromDir(versionDir)
 	if err != nil {
 		result.Error = fmt.Errorf("'%s (%s)' isn't installed", appName, version)
 		return result
 	}
 
-	info, _ := scoop.ReadInstallInfo(filepath.Join(versionDir, "install.json"))
-	arch := info.Architecture
+	info, _ := scoop.ReadInstallInfoFromDir(versionDir)
+	arch := ""
+	if info != nil {
+		arch = info.Architecture
+	}
 	if arch == "" {
 		arch = detectArch()
 	}
@@ -169,6 +171,9 @@ func (s *ResetService) ResetSingle(input string, opts ResetOptions) ResetResult 
 		s.ctx.GetLogger().Header("Setting environment")
 		persistDir := filepath.Join(paths.Root, "persist", appName)
 		expandedEnv := install.SetupHookEnvVars(currentLink, versionDir, version, arch, appName, persistDir, paths.Root, "", scope == scoop.ScopeGlobal)
+		if info != nil {
+			expandedEnv["bucket"] = info.Bucket
+		}
 		envVars = install.ExpandEnvSetVars(envVars, expandedEnv)
 		if err := install.SetEnvVarsNoBroadcast(envVars, scope); err != nil {
 			s.ctx.GetLogger().Warn(fmt.Sprintf("env set batch: %v", err))

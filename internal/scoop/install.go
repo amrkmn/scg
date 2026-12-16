@@ -2,12 +2,21 @@ package scoop
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-// InstallInfo represents the install.json file stored in each app's version directory.
+const (
+	// InstallInfoFilename is the Scoop v0.6.0+ install metadata filename.
+	InstallInfoFilename = "scoop-install.json"
+	// LegacyInstallInfoFilename is the pre-0.6.0 install metadata filename.
+	LegacyInstallInfoFilename = "install.json"
+)
+
+// InstallInfo represents the scoop-install.json (or legacy install.json) file
+// stored in each app's version directory.
 type InstallInfo struct {
 	Architecture string `json:"architecture"`
 	Bucket       string `json:"bucket"`
@@ -15,7 +24,32 @@ type InstallInfo struct {
 	URL          string `json:"url"`
 }
 
-// ReadInstallInfo reads and parses an install.json file from disk.
+// ResolveInstallInfoPath returns the path to the install metadata file in dir,
+// preferring scoop-install.json and falling back to legacy install.json.
+func ResolveInstallInfoPath(dir string) string {
+	newPath := filepath.Join(dir, InstallInfoFilename)
+	if _, err := os.Stat(newPath); err == nil {
+		return newPath
+	}
+	legacyPath := filepath.Join(dir, LegacyInstallInfoFilename)
+	if _, err := os.Stat(legacyPath); err == nil {
+		return legacyPath
+	}
+	return newPath
+}
+
+// ReadInstallInfoFromDir reads install metadata from dir, preferring
+// scoop-install.json and falling back to legacy install.json only if missing.
+func ReadInstallInfoFromDir(dir string) (*InstallInfo, error) {
+	newPath := filepath.Join(dir, InstallInfoFilename)
+	info, err := ReadInstallInfo(newPath)
+	if err == nil || !errors.Is(err, os.ErrNotExist) {
+		return info, err
+	}
+	return ReadInstallInfo(filepath.Join(dir, LegacyInstallInfoFilename))
+}
+
+// ReadInstallInfo reads and parses an install metadata file from disk.
 // If the bucket field is absent, it is derived from the url field path.
 func ReadInstallInfo(path string) (*InstallInfo, error) {
 	data, err := os.ReadFile(path)

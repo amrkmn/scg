@@ -69,10 +69,14 @@ func NewExportCommand() *cobra.Command {
 				}
 				var appList []appExport
 				for _, a := range installed {
+					source := a.Bucket
+					if source == "" && !scoop.IsUserManifest(a.Name, a.URL) {
+						source = a.URL
+					}
 					appList = append(appList, appExport{
 						Name:    a.Name,
 						Version: a.Version,
-						Source:  a.Bucket,
+						Source:  source,
 						Global:  a.Scope == scoop.ScopeGlobal,
 						Held:    a.Held,
 					})

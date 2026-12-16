@@ -3,6 +3,7 @@ package scoop
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -83,5 +84,50 @@ func TestGetUserRoot(t *testing.T) {
 		if root != expected {
 			t.Errorf("GetUserRoot() = %q, want %q", root, expected)
 		}
+	}
+}
+
+func TestResolveCurrentDirManifestFallback(t *testing.T) {
+	for _, filename := range []string{ManifestFilename, LegacyManifestFilename} {
+		t.Run(filename, func(t *testing.T) {
+			tmpHome := t.TempDir()
+			t.Setenv("USERPROFILE", tmpHome)
+
+			currentDir := filepath.Join(tmpHome, "scoop", "apps", "demo", "current")
+			if err := os.MkdirAll(currentDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(currentDir, filename), []byte(`{"version":"2.1.0"}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := ResolveCurrentDir("demo", ScopeUser)
+			if err != nil {
+				t.Fatalf("ResolveCurrentDir error: %v", err)
+			}
+			want := filepath.Join(tmpHome, "scoop", "apps", "demo", "2.1.0")
+			if got != want {
+				t.Fatalf("ResolveCurrentDir() = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestUserManifestHelpers(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("USERPROFILE", tmpHome)
+
+	want := filepath.Join(tmpHome, "scoop", "workspace", "ripgrep.json")
+	if got := UserManifestPath("ripgrep"); got != want {
+		t.Fatalf("UserManifestPath() = %q, want %q", got, want)
+	}
+	if !IsUserManifest("ripgrep", strings.ToUpper(want)) {
+		t.Fatalf("IsUserManifest should match case-insensitively on Windows")
+	}
+	if IsUserManifest("ripgrep", filepath.Join(tmpHome, "other", "ripgrep.json")) {
+		t.Fatal("IsUserManifest returned true for non-workspace path")
+	}
+	if IsUserManifest("ripgrep", "") {
+		t.Fatal("IsUserManifest returned true for empty URL")
 	}
 }

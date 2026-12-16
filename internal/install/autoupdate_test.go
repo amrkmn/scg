@@ -406,3 +406,80 @@ func TestGenerateManifestForVersionKeepsOriginalOnUnrelatedFields(t *testing.T) 
 		t.Errorf("url = %v", got.URL)
 	}
 }
+
+func TestGenerateManifestForVersionGitHubHashMode(t *testing.T) {
+	wantHash := "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+	apiJSON := `[{
+		"assets": [
+			{"browser_download_url": "https://github.com/acme/tool/releases/download/v1.2.0/tool-1.2.0.zip", "digest": "sha256:` + wantHash + `"},
+			{"browser_download_url": "https://github.com/acme/tool/releases/download/v1.2.0/no-digest.zip"}
+		]
+	}]`
+
+	origFetch := autoupdateFetchURL
+	var fetchedURL string
+	autoupdateFetchURL = func(target, proxy string) ([]byte, error) {
+		fetchedURL = target
+		return []byte(apiJSON), nil
+	}
+	defer func() { autoupdateFetchURL = origFetch }()
+
+	t.Run("extracts digest from GitHub API stripping url fragment", func(t *testing.T) {
+		fetchedURL = ""
+		m := &scoop.Manifest{
+			Version: "1.0.0",
+			URL:     "https://github.com/acme/tool/releases/download/v1.0.0/tool-1.0.0.zip#/tool.zip",
+			Hash:    "oldhash",
+			Autoupdate: map[string]any{
+				"url": "https://github.com/acme/tool/releases/download/v$version/tool-$version.zip#/tool.zip",
+			},
+		}
+
+		got, err := GenerateManifestForVersion(m, "tool", "1.2.0", scoop.ScopeUser, "", false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if fetchedURL != "https://api.github.com/repos/acme/tool/releases" {
+			t.Fatalf("fetched URL = %q, want GitHub releases API", fetchedURL)
+		}
+		if got.Hash != wantHash {
+			t.Fatalf("Hash = %v, want %s", got.Hash, wantHash)
+		}
+	})
+
+	t.Run("falls back to download when asset digest is absent", func(t *testing.T) {
+		origDL := autoupdateDownload
+		dlCalled := false
+		autoupdateDownload = func(appName, version, rawURL string, scope scoop.InstallScope, proxy string, verbose bool) (string, error) {
+			dlCalled = true
+			p := filepath.Join(t.TempDir(), "payload.zip")
+			if err := os.WriteFile(p, []byte("hello"), 0o644); err != nil {
+				return "", err
+			}
+			return p, nil
+		}
+		defer func() { autoupdateDownload = origDL }()
+
+		m := &scoop.Manifest{
+			Version: "1.0.0",
+			URL:     "https://github.com/acme/tool/releases/download/v1.0.0/no-digest.zip",
+			Hash:    "oldhash",
+			Autoupdate: map[string]any{
+				"url":  "https://github.com/acme/tool/releases/download/v$version/no-digest.zip",
+				"hash": map[string]any{"mode": "github"},
+			},
+		}
+
+		got, err := GenerateManifestForVersion(m, "tool", "1.2.0", scoop.ScopeUser, "", false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !dlCalled {
+			t.Fatal("expected fallback download when digest missing")
+		}
+		wantFallback := "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+		if got.Hash != wantFallback {
+			t.Fatalf("Hash = %v, want %s", got.Hash, wantFallback)
+		}
+	})
+}

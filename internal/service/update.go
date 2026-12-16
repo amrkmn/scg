@@ -249,40 +249,31 @@ func (s *UpdateService) updateSingle(app InstalledApp, status AppStatusResult, o
 		return result
 	}
 
-	result.OldVersion = status.Installed
-	result.NewVersion = status.Latest
+	result.OldVersion = app.Version
+	if result.OldVersion == "" {
+		result.OldVersion = status.Installed
+	}
+
+	_, appName := parseBucketAndApp(app.Name)
+	m, bucketName, manifestURL, err := s.resolveUpdateManifest(app, opts.Force)
+	if err != nil {
+		result.Error = err
+		return result
+	}
+
+	if !opts.Force && result.OldVersion != "" && m.Version == result.OldVersion {
+		result.Skipped = true
+		if !opts.Quiet {
+			s.ctx.GetLogger().Skip(app.Name, "up-to-date")
+		}
+		return result
+	}
+
+	result.NewVersion = m.Version
 
 	if !opts.Quiet {
 		s.ctx.GetLogger().Header(fmt.Sprintf("Upgrading %s", app.Name))
 		s.ctx.GetLogger().Log(fmt.Sprintf("%s -> %s", result.OldVersion, result.NewVersion))
-	}
-
-	// Resolve manifest and architecture to pre-download.
-	_, appName := parseBucketAndApp(app.Name)
-
-	// Use the original bucket from install.json to look up the manifest,
-	// so the download URL/hash matches what InstallSingle will use.
-	manifestLookup := app.Name
-	if app.Bucket != "" {
-		manifestLookup = fmt.Sprintf("%s/%s", app.Bucket, appName)
-	}
-	installed, bucket := s.manifests.FindManifestPair(manifestLookup)
-	var m *scoop.Manifest
-	var bucketName string
-	if bucket != nil {
-		m = bucket.Manifest
-		bucketName = bucket.Bucket
-	} else if installed != nil {
-		m = installed.Manifest
-		bucketName = installed.Bucket
-	} else {
-		result.Error = fmt.Errorf("manifest not found for %s", app.Name)
-		return result
-	}
-
-	// Prefer the original bucket from install.json when available.
-	if app.Bucket != "" {
-		bucketName = app.Bucket
 	}
 
 	arch := opts.Arch
@@ -375,7 +366,12 @@ func (s *UpdateService) updateSingle(app InstalledApp, status AppStatusResult, o
 		SkipDownload: true,
 		FromBucket:   bucketName,
 	}
-	installResult := s.installer.InstallSingle(app.Name, installOpts)
+	var installResult InstallResult
+	if manifestURL != "" && bucketName == "" {
+		installResult = s.installer.InstallManifest(m, appName, "", manifestURL, installOpts)
+	} else {
+		installResult = s.installer.InstallSingle(app.Name, installOpts)
+	}
 	if installResult.Error != nil && !installResult.Skipped {
 		result.Error = fmt.Errorf("install failed: %w", installResult.Error)
 		return result
@@ -389,6 +385,47 @@ func (s *UpdateService) updateSingle(app InstalledApp, status AppStatusResult, o
 	}
 	result.Success = true
 	return result
+}
+
+func (s *UpdateService) resolveUpdateManifest(app InstalledApp, force bool) (*scoop.Manifest, string, string, error) {
+	_, appName := parseBucketAndApp(app.Name)
+
+	// Forced update on an @version pin breaks the pin and resolves against the bucket HEAD.
+	if force && app.Bucket == "" && scoop.IsUserManifest(appName, app.URL) {
+		if _, bucket := s.manifests.FindManifestPair(appName); bucket != nil {
+			return bucket.Manifest, bucket.Bucket, "", nil
+		}
+	}
+
+	if app.Bucket == "" && app.URL != "" {
+		m, err := readManifestFromURLOrPath(app.URL)
+		if err != nil {
+			return nil, "", "", fmt.Errorf("manifest not found for %s: %w", app.Name, err)
+		}
+		return m, "", app.URL, nil
+	}
+
+	// Use the original bucket from scoop-install.json when available.
+	manifestLookup := app.Name
+	if app.Bucket != "" {
+		manifestLookup = fmt.Sprintf("%s/%s", app.Bucket, appName)
+	}
+	installed, bucket := s.manifests.FindManifestPair(manifestLookup)
+	if bucket != nil {
+		bucketName := bucket.Bucket
+		if app.Bucket != "" {
+			bucketName = app.Bucket
+		}
+		return bucket.Manifest, bucketName, "", nil
+	}
+	if installed != nil {
+		bucketName := installed.Bucket
+		if app.Bucket != "" {
+			bucketName = app.Bucket
+		}
+		return installed.Manifest, bucketName, "", nil
+	}
+	return nil, "", "", fmt.Errorf("manifest not found for %s", app.Name)
 }
 
 func appKey(name string, scope scoop.InstallScope) string {

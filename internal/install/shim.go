@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"go.noz.one/scg/internal/scoop"
@@ -17,6 +18,7 @@ import (
 const (
 	imageSubsystemWindowsGUI uint16 = 2
 	imageSubsystemWindowsCUI uint16 = 3
+	imageFileMachineI386     uint16 = 0x014C
 
 	peDOSSignature    uint16 = 0x5A4D
 	peNTSignature     uint32 = 0x00004550
@@ -25,6 +27,7 @@ const (
 
 	peDOSHeaderMinSize = 0x40
 	peLfanewOffset     = 0x3C
+	peMachineOffset    = 0x04
 	peOptHeaderOffset  = 0x18
 	peSubsystemOffset  = 0x5C
 )
@@ -170,9 +173,20 @@ func createSingleShim(def ShimDef, appCurrentDir, shimDir string) error {
 		return fmt.Errorf("failed to create shim directory: %w", err)
 	}
 
+	// Write the shim executable first so we can inspect its PE machine architecture.
+	shimExePath := filepath.Join(shimDir, def.Name+".exe")
+	if err := writeShimExe(shimExePath); err != nil {
+		return fmt.Errorf("failed to write shim exe: %w", err)
+	}
+
+	shimTarget := absTarget
+	if machine, ok := getPEMachine(shimExePath); ok {
+		shimTarget = rewriteWoW64SystemPath(absTarget, machine, is64BitWindows(), os.Getenv("SystemRoot"))
+	}
+
 	// Write the .shim file.
 	shimFilePath := filepath.Join(shimDir, def.Name+".shim")
-	shimContent := fmt.Sprintf("path = \"%s\"\n", absTarget)
+	shimContent := fmt.Sprintf("path = \"%s\"\n", shimTarget)
 	if def.Args != "" {
 		// Expand Scoop variables using the APP directory (not the resolved target).
 		expanded := def.Args
@@ -183,12 +197,6 @@ func createSingleShim(def ShimDef, appCurrentDir, shimDir string) error {
 	}
 	if err := os.WriteFile(shimFilePath, []byte(shimContent), 0o644); err != nil {
 		return fmt.Errorf("failed to write .shim file: %w", err)
-	}
-
-	// Write the shim executable.
-	shimExePath := filepath.Join(shimDir, def.Name+".exe")
-	if err := writeShimExe(shimExePath); err != nil {
-		return fmt.Errorf("failed to write shim exe: %w", err)
 	}
 
 	// Scoop's shim checks its own PE subsystem at runtime, so patch GUI targets onto the shim copy.
@@ -251,6 +259,79 @@ func getPESubsystem(path string) (uint16, bool) {
 		return 0, false
 	}
 	return subsystem, true
+}
+
+func getPEMachine(path string) (uint16, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = f.Close() }()
+
+	var dosHeader [peDOSHeaderMinSize]byte
+	if _, err := f.ReadAt(dosHeader[:], 0); err != nil {
+		return 0, false
+	}
+	if binary.LittleEndian.Uint16(dosHeader[0:2]) != peDOSSignature {
+		return 0, false
+	}
+	eLfanew := binary.LittleEndian.Uint32(dosHeader[peLfanewOffset : peLfanewOffset+4])
+	if eLfanew < peDOSHeaderMinSize {
+		return 0, false
+	}
+
+	var peHeader [peMachineOffset + 2]byte
+	if _, err := f.ReadAt(peHeader[:], int64(eLfanew)); err != nil {
+		return 0, false
+	}
+	if binary.LittleEndian.Uint32(peHeader[0:4]) != peNTSignature {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint16(peHeader[peMachineOffset : peMachineOffset+2]), true
+}
+
+func is64BitWindows() bool {
+	return runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64" || os.Getenv("PROCESSOR_ARCHITEW6432") != ""
+}
+
+func rewriteWoW64SystemPath(target string, shimMachine uint16, is64BitOS bool, systemRoot string) string {
+	if shimMachine != imageFileMachineI386 || !is64BitOS || strings.TrimSpace(systemRoot) == "" {
+		return target
+	}
+
+	cleanTarget := filepath.Clean(target)
+	cleanRoot := filepath.Clean(systemRoot)
+	sys32Prefix := filepath.Join(cleanRoot, "System32") + string(filepath.Separator)
+	sysnativePrefix := filepath.Join(cleanRoot, "Sysnative") + string(filepath.Separator)
+	syswowPrefix := filepath.Join(cleanRoot, "SysWOW64") + string(filepath.Separator)
+
+	if hasFoldPrefix(cleanTarget, sys32Prefix) {
+		return sysnativePrefix + cleanTarget[len(sys32Prefix):]
+	}
+	if hasFoldPrefix(cleanTarget, syswowPrefix) {
+		return sys32Prefix + cleanTarget[len(syswowPrefix):]
+	}
+	return target
+}
+
+func hasFoldPrefix(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+// ResolveShimTargetPath checks whether a .shim target exists on disk, falling back
+// from \Sysnative\ to \System32\ when an x86 shim target is inspected on 64-bit Windows.
+func ResolveShimTargetPath(target string) (string, bool) {
+	if _, err := os.Stat(target); err == nil {
+		return target, true
+	}
+	const sysnativeSeg = `\sysnative\`
+	if idx := strings.Index(strings.ToLower(target), sysnativeSeg); idx >= 0 {
+		fallback := target[:idx] + `\System32\` + target[idx+len(sysnativeSeg):]
+		if _, err := os.Stat(fallback); err == nil {
+			return fallback, true
+		}
+	}
+	return "", false
 }
 
 func setPESubsystem(path string, subsystem uint16) (retErr error) {

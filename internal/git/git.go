@@ -272,3 +272,48 @@ func GetCurrentBranch(repoPath string) (string, error) {
 func GetRemoteTrackingBranch(repoPath string) (string, error) {
 	return run(repoPath, "rev-parse", "--abbrev-ref", "HEAD@{u}")
 }
+
+// ShowFileAtRef reads a file's raw contents from a git revision (`<ref>:<relPath>`).
+func ShowFileAtRef(repoPath, ref, relPath string) ([]byte, error) {
+	cmd := exec.Command("git", "show", ref+":"+relPath)
+	cmd.Dir = repoPath
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git show %s:%s: %w\n%s", ref, relPath, err, stderr.String())
+	}
+	return stdout.Bytes(), nil
+}
+
+// LogCommitsForPathRegex returns commit hashes modifying relPath where diff matches regex pattern (-G).
+func LogCommitsForPathRegex(repoPath, relPath, pattern string, limit int) ([]string, error) {
+	return logCommitsForPath(repoPath, relPath, "-G", pattern, limit)
+}
+
+// LogCommitsForPathString returns commit hashes modifying relPath where search string count changed (-S).
+func LogCommitsForPathString(repoPath, relPath, search string, limit int) ([]string, error) {
+	return logCommitsForPath(repoPath, relPath, "-S", search, limit)
+}
+
+func logCommitsForPath(repoPath, relPath, flag, expr string, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	out, err := run(repoPath, "log", "--follow", "-n", strconv.Itoa(limit), "--format=%H", flag, expr, "--", relPath)
+	if err != nil {
+		return nil, err
+	}
+	if out == "" {
+		return nil, nil
+	}
+	lines := strings.Split(out, "\n")
+	commits := make([]string, 0, len(lines))
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if l != "" {
+			commits = append(commits, l)
+		}
+	}
+	return commits, nil
+}
