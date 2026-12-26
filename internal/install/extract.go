@@ -98,7 +98,10 @@ func (e *Extractor) extractZipNative(archivePath, destDir string) error {
 		targetPath := filepath.Join(cleanDest, f.Name)
 
 		// Security: prevent zip slip.
-		if targetPath != cleanDest && !strings.HasPrefix(targetPath, destPrefix) {
+		if targetPath == cleanDest {
+			continue
+		}
+		if !strings.HasPrefix(targetPath, destPrefix) {
 			return fmt.Errorf("%w: %s escapes destination", errZipSlip, f.Name)
 		}
 		if !IsPathInDir(cleanDest, targetPath) {
