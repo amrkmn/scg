@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,7 +23,14 @@ type AppStatusResult struct {
 	Outdated    bool
 	Failed      bool
 	Held        bool
+	Deprecated  bool
+	Removed     bool
 	MissingDeps []string
+}
+
+type statusConfig struct {
+	updateNightly bool
+	forceUpdate   bool
 }
 
 // StatusService checks the update status of installed apps.
@@ -37,12 +45,30 @@ func NewStatusService(ctx AppContext) *StatusService {
 	return &StatusService{ctx: ctx}
 }
 
+func (s *StatusService) loadStatusConfig() statusConfig {
+	cfgSvc := NewConfigService(s.ctx)
+	var cfg statusConfig
+	if v, ok := cfgSvc.Get("update_nightly"); ok {
+		if b, ok := v.(bool); ok {
+			cfg.updateNightly = b
+		}
+	}
+	if v, ok := cfgSvc.Get("force_update"); ok {
+		if b, ok := v.(bool); ok {
+			cfg.forceUpdate = b
+		}
+	}
+	return cfg
+}
+
 // CheckStatus checks all given apps against available buckets concurrently.
 // onProgress is called after each app is processed.
 func (s *StatusService) CheckStatus(apps []InstalledApp, buckets []BucketInfo, onProgress func()) []AppStatusResult {
 	if len(apps) == 0 {
 		return nil
 	}
+
+	cfg := s.loadStatusConfig()
 
 	ch := make(chan AppStatusResult, len(apps))
 	var wg sync.WaitGroup
@@ -51,7 +77,7 @@ func (s *StatusService) CheckStatus(apps []InstalledApp, buckets []BucketInfo, o
 		wg.Add(1)
 		go func(a InstalledApp) {
 			defer wg.Done()
-			result := s.checkApp(a, buckets)
+			result := s.checkAppWithConfig(a, buckets, cfg)
 			if onProgress != nil {
 				onProgress()
 			}
@@ -72,6 +98,10 @@ func (s *StatusService) CheckStatus(apps []InstalledApp, buckets []BucketInfo, o
 }
 
 func (s *StatusService) checkApp(app InstalledApp, buckets []BucketInfo) AppStatusResult {
+	return s.checkAppWithConfig(app, buckets, s.loadStatusConfig())
+}
+
+func (s *StatusService) checkAppWithConfig(app InstalledApp, buckets []BucketInfo, cfg statusConfig) AppStatusResult {
 	result := AppStatusResult{
 		Name:      app.Name,
 		Scope:     app.Scope,
@@ -84,78 +114,92 @@ func (s *StatusService) checkApp(app InstalledApp, buckets []BucketInfo) AppStat
 		return result
 	}
 
-	latest, deprecated := s.findLatestVersion(app, buckets)
-	result.Latest = latest
-	_ = deprecated
-
-	if latest != "" {
-		cmp := compareVersionArrays(
-			parseVersionString(app.Version),
-			parseVersionString(latest),
-		)
-		result.Outdated = cmp < 0
+	manifest, deprecated := s.resolveStatusManifest(app, buckets)
+	result.Deprecated = deprecated
+	if manifest == nil {
+		result.Removed = true
+		return result
 	}
 
-	// Check missing dependencies.
-	result.MissingDeps = s.findMissingDeps(app, buckets)
+	result.Latest = manifest.Version
+	if result.Latest != "" {
+		cmp := CompareVersionWithOptions(app.Version, result.Latest, VersionCompareOptions{
+			UpdateNightly: cfg.updateNightly,
+		})
+		if cfg.forceUpdate {
+			result.Outdated = cmp != 0
+		} else {
+			result.Outdated = cmp < 0
+		}
+	}
+
+	// Check missing dependencies from the resolved manifest.
+	result.MissingDeps = s.findMissingDepsFromManifest(manifest)
 
 	return result
 }
 
-// findLatestVersion searches all buckets for the highest available version of the app,
-// or reads app.URL directly when installed via a URL, local manifest, or pinned workspace manifest.
-func (s *StatusService) findLatestVersion(app InstalledApp, buckets []BucketInfo) (string, bool) {
-	if app.Bucket == "" && app.URL != "" {
-		m, err := readManifestFromURLOrPath(app.URL)
-		if err != nil || m.Version == "" {
-			return "", false
-		}
-		return m.Version, m.Deprecated != nil
-	}
-
-	var best string
-	deprecated := false
-
-	checkManifest := func(b BucketInfo) {
-		manifestDir := b.ManifestDir
-		manifestPath := filepath.Join(manifestDir, app.Name+".json")
-		m, err := scoop.ReadManifest(manifestPath)
-		if err != nil {
-			return
-		}
-		if m.Version == "" {
-			return
-		}
-		if best == "" {
-			best = m.Version
-			if m.Deprecated != nil {
-				deprecated = true
-			}
-		} else if compareVersionArrays(parseVersionString(m.Version), parseVersionString(best)) > 0 {
-			best = m.Version
-			deprecated = m.Deprecated != nil
-		}
-	}
-
-	// Check installed bucket first.
+// resolveStatusManifest resolves the authoritative manifest for an installed app,
+// matching Scoop's manifest($app, $bucket, $url) semantics:
+//   - If app.Bucket is set, only that bucket is checked (never other buckets), and
+//     <bucket>/deprecated is checked for deprecation.
+//   - Otherwise, if app.URL is set, the URL or local file path is read directly.
+//   - Otherwise, no manifest can be resolved (manifest removed).
+func (s *StatusService) resolveStatusManifest(app InstalledApp, buckets []BucketInfo) (*scoop.Manifest, bool) {
 	if app.Bucket != "" {
 		for _, b := range buckets {
-			if strings.EqualFold(b.Name, app.Bucket) {
-				checkManifest(b)
-				break
+			if !strings.EqualFold(b.Name, app.Bucket) {
+				continue
 			}
+			deprecated := isDeprecatedInBucket(b.Path, app.Name)
+			manifestPath := filepath.Join(b.ManifestDir, app.Name+".json")
+			m, err := scoop.ReadManifest(manifestPath)
+			if err != nil {
+				return nil, deprecated
+			}
+			return m, deprecated
 		}
+		return nil, false
 	}
 
-	// Check remaining buckets.
-	for _, b := range buckets {
-		if strings.EqualFold(b.Name, app.Bucket) {
-			continue
+	if app.URL != "" {
+		m, err := readManifestFromURLOrPath(app.URL)
+		if err != nil {
+			return nil, false
 		}
-		checkManifest(b)
+		return m, false
 	}
 
-	return best, deprecated
+	return nil, false
+}
+
+// isDeprecatedInBucket checks whether <bucketRoot>/deprecated contains <appName>.json
+// (directly or in a subdirectory), matching Scoop's app_status deprecation check.
+func isDeprecatedInBucket(bucketRoot, appName string) bool {
+	if bucketRoot == "" {
+		return false
+	}
+	deprecatedDir := filepath.Join(bucketRoot, "deprecated")
+	fi, err := os.Stat(deprecatedDir)
+	if err != nil || !fi.IsDir() {
+		return false
+	}
+	target := appName + ".json"
+	if _, err := os.Stat(filepath.Join(deprecatedDir, target)); err == nil {
+		return true
+	}
+	found := false
+	_ = filepath.WalkDir(deprecatedDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if strings.EqualFold(d.Name(), target) {
+			found = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
 }
 
 func (s *StatusService) getInstalledSet() map[string]bool {
@@ -174,23 +218,12 @@ func (s *StatusService) getInstalledSet() map[string]bool {
 	return s.installedSet
 }
 
-// findMissingDeps checks whether the app's dependencies are installed.
-func (s *StatusService) findMissingDeps(app InstalledApp, buckets []BucketInfo) []string {
-	// Load manifest to get depends field.
-	var depends []string
-	for _, b := range buckets {
-		if app.Bucket != "" && !strings.EqualFold(b.Name, app.Bucket) {
-			continue
-		}
-		manifestDir := b.ManifestDir
-		m, err := scoop.ReadManifest(filepath.Join(manifestDir, app.Name+".json"))
-		if err != nil {
-			continue
-		}
-		depends = toStringSlice(m.Depends)
-		break
+// findMissingDepsFromManifest checks whether the manifest's dependencies are installed.
+func (s *StatusService) findMissingDepsFromManifest(manifest *scoop.Manifest) []string {
+	if manifest == nil {
+		return nil
 	}
-
+	depends := toStringSlice(manifest.Depends)
 	if len(depends) == 0 {
 		return nil
 	}
@@ -232,63 +265,6 @@ func toStringSlice(v any) []string {
 		return val
 	}
 	return nil
-}
-
-// parseVersionString converts a version string into a comparable 4-part integer array.
-// e.g. "1.2.3-beta" -> [1, 2, 3, 0]
-func parseVersionString(v string) [4]int {
-	var result [4]int
-	idx := 0
-	start := 0
-	inPart := false
-	for i := 0; i < len(v); i++ {
-		c := v[i]
-		if c == '.' || c == '-' || c == '_' || c == '+' {
-			if inPart {
-				result[idx] = leadingInt(v[start:i])
-				idx++
-				if idx >= 4 {
-					return result
-				}
-				inPart = false
-			}
-		} else {
-			if !inPart {
-				start = i
-				inPart = true
-			}
-		}
-	}
-	if inPart && idx < 4 {
-		result[idx] = leadingInt(v[start:])
-	}
-	return result
-}
-
-func leadingInt(s string) int {
-	n := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= '0' && c <= '9' {
-			n = n*10 + int(c-'0')
-		} else {
-			break
-		}
-	}
-	return n
-}
-
-// compareVersionArrays returns -1 if a < b, 0 if equal, 1 if a > b.
-func compareVersionArrays(a, b [4]int) int {
-	for i := 0; i < 4; i++ {
-		if a[i] < b[i] {
-			return -1
-		}
-		if a[i] > b[i] {
-			return 1
-		}
-	}
-	return 0
 }
 
 // GetInstalledAppsForScope returns installed apps filtered to a specific scope.

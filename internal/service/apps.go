@@ -207,6 +207,71 @@ func (s *AppsService) InvalidateCache() {
 	appsCache.mu.Unlock()
 }
 
+// ListForStatus returns all app entries across both scopes, including apps whose
+// installation failed (missing or broken current/ junction).
+func (s *AppsService) ListForStatus() ([]InstalledApp, error) {
+	var all []InstalledApp
+	var errors []error
+	for _, paths := range scoop.BothScopes() {
+		apps, err := scanAppsDirForStatus(paths)
+		if err != nil {
+			if s.ctx.GetVerbose() {
+				s.ctx.GetLogger().Warn(fmt.Sprintf("Failed to scan %s scope: %v", paths.Scope, err))
+			}
+			errors = append(errors, fmt.Errorf("%s: %w", paths.Scope, err))
+			continue
+		}
+		all = append(all, apps...)
+	}
+
+	if len(all) == 0 && len(errors) > 0 {
+		return nil, errors[0]
+	}
+
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].Name != all[j].Name {
+			return all[i].Name < all[j].Name
+		}
+		return all[i].Scope == scoop.ScopeUser
+	})
+	return all, nil
+}
+
+// scanAppsDirForStatus reads all app directories in a scope, preserving apps with
+// missing or broken current/ junctions as failed entries (empty CurrentPath/Version).
+func scanAppsDirForStatus(paths scoop.ScoopPaths) ([]InstalledApp, error) {
+	entries, err := os.ReadDir(paths.Apps)
+	if err != nil {
+		return nil, err
+	}
+
+	var apps []InstalledApp
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if name == "scoop" {
+			continue
+		}
+		app, err := readAppInfo(name, paths)
+		if err != nil {
+			apps = append(apps, InstalledApp{
+				Name:   name,
+				Scope:  paths.Scope,
+				AppDir: filepath.Join(paths.Apps, name),
+			})
+			continue
+		}
+		if _, statErr := os.Stat(app.CurrentPath); statErr != nil {
+			app.CurrentPath = ""
+			app.Version = ""
+		}
+		apps = append(apps, app)
+	}
+	return apps, nil
+}
+
 // scanAppsDir reads all installed apps in a single scope's apps directory.
 func scanAppsDir(paths scoop.ScoopPaths, ctx AppContext) ([]InstalledApp, error) {
 	entries, err := os.ReadDir(paths.Apps)

@@ -325,10 +325,7 @@ func (s *ManifestService) ReadManifestPair(input string, installed, bucket *Foun
 	}
 
 	if fields.InstalledVersion != "" && fields.LatestVersion != "" {
-		fields.UpdateAvailable = compareVersionArrays(
-			parseVersionString(fields.InstalledVersion),
-			parseVersionString(fields.LatestVersion),
-		) < 0
+		fields.UpdateAvailable = CompareVersion(fields.InstalledVersion, fields.LatestVersion) < 0
 	}
 
 	// Install date from installed app's current dir mtime.

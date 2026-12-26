@@ -23,7 +23,7 @@ func NewStatusCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmdctx.MustFromCmd(cmd)
 
-			apps, err := ctx.Services.Apps.ListInstalled("")
+			apps, err := ctx.Services.Apps.ListForStatus()
 			if err != nil {
 				return err
 			}
@@ -39,22 +39,25 @@ func NewStatusCommand() *cobra.Command {
 				}
 			}
 
-			scoopOutdated, _ := ctx.Services.Buckets.CheckScoopStatus(flagLocal)
-			if scoopOutdated {
-				ctx.GetLogger().Warn("scoop has updates available; run 'scoop update' to update")
-			} else {
-				ctx.GetLogger().Done("scoop", "up-to-date")
-			}
-
 			buckets, _ := ctx.Services.Buckets.List("")
-			bucketsOutdated, _ := ctx.Services.Buckets.CheckBucketsStatus(flagLocal, buckets)
 
-			if bucketsOutdated {
-				ctx.GetLogger().Warn("some buckets have updates available; run 'scg bucket update' to update")
-			} else {
-				ctx.GetLogger().Done("buckets", "up-to-date")
+			// Match Scoop's -l/--local: skip remote/git checks for Scoop and buckets.
+			if !flagLocal {
+				scoopOutdated, _ := ctx.Services.Buckets.CheckScoopStatus(false)
+				if scoopOutdated {
+					ctx.GetLogger().Warn("scoop has updates available; run 'scoop update' to update")
+				} else {
+					ctx.GetLogger().Done("scoop", "up-to-date")
+				}
+
+				bucketsOutdated, _ := ctx.Services.Buckets.CheckBucketsStatus(false, buckets)
+				if bucketsOutdated {
+					ctx.GetLogger().Warn("some buckets have updates available; run 'scg bucket update' to update")
+				} else {
+					ctx.GetLogger().Done("buckets", "up-to-date")
+				}
+				_, _ = fmt.Fprintln(cmd.OutOrStdout())
 			}
-			_, _ = fmt.Fprintln(cmd.OutOrStdout())
 
 			appResults := ctx.Services.Status.CheckStatus(checkApps, buckets, nil)
 
@@ -64,7 +67,7 @@ func NewStatusCommand() *cobra.Command {
 				display = appResults
 			} else {
 				for _, r := range appResults {
-					if r.Outdated || r.Failed || len(r.MissingDeps) > 0 {
+					if r.Outdated || r.Failed || r.Deprecated || r.Removed || len(r.MissingDeps) > 0 {
 						display = append(display, r)
 					}
 				}
@@ -84,20 +87,30 @@ func NewStatusCommand() *cobra.Command {
 			for _, r := range display {
 				name := ui.BoldCyan(r.Name)
 
-				latest := r.Latest
+				latest := ""
 				if r.Outdated {
 					latest = ui.Yellow("* " + r.Latest)
+				} else if flagVerbose {
+					latest = r.Latest
 				}
 
-				info := ""
+				var infoParts []string
 				if r.Failed {
-					info = ui.Red("Failed")
-				} else if r.Held {
-					info = ui.Yellow("Held")
+					infoParts = append(infoParts, ui.Red("Install failed"))
 				}
+				if r.Held {
+					infoParts = append(infoParts, ui.Yellow("Held package"))
+				}
+				if r.Deprecated {
+					infoParts = append(infoParts, ui.Yellow("Deprecated"))
+				}
+				if r.Removed {
+					infoParts = append(infoParts, ui.Yellow("Manifest removed"))
+				}
+				info := strings.Join(infoParts, ", ")
 
 				// In verbose mode, show status for up-to-date apps
-				if flagVerbose && !r.Outdated && !r.Failed && len(r.MissingDeps) == 0 && !r.Held {
+				if flagVerbose && !r.Outdated && len(infoParts) == 0 && len(r.MissingDeps) == 0 {
 					info = ui.Dim("up-to-date")
 				}
 
