@@ -2,6 +2,7 @@ package install
 
 import (
 	"archive/zip"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 )
+
+var errZipSlip = errors.New("zip slip detected")
 
 // Extractor handles archive extraction for Scoop packages.
 type Extractor struct {
@@ -63,8 +66,13 @@ func (e *Extractor) Extract(archivePath, destDir string, opts ExtractionOptions)
 // then falls back to 7zip.
 func (e *Extractor) extractZip(archivePath, destDir string) error {
 	// Try native Go extraction first.
-	if err := e.extractZipNative(archivePath, destDir); err == nil {
+	err := e.extractZipNative(archivePath, destDir)
+	if err == nil {
 		return nil
+	}
+	// Never fall back to another extractor if a path-traversal attack was detected.
+	if errors.Is(err, errZipSlip) {
+		return err
 	}
 
 	// Fall back to 7zip.
@@ -80,12 +88,21 @@ func (e *Extractor) extractZipNative(archivePath, destDir string) error {
 	}
 	defer func() { _ = r.Close() }()
 
+	cleanDest := filepath.Clean(destDir)
+	destPrefix := cleanDest + string(os.PathSeparator)
+	if strings.HasSuffix(cleanDest, string(os.PathSeparator)) {
+		destPrefix = cleanDest
+	}
+
 	for _, f := range r.File {
-		targetPath := filepath.Join(destDir, f.Name)
+		targetPath := filepath.Join(cleanDest, f.Name)
 
 		// Security: prevent zip slip.
-		if !IsPathInDir(destDir, targetPath) {
-			return fmt.Errorf("zip slip detected: %s escapes destination", f.Name)
+		if targetPath != cleanDest && !strings.HasPrefix(targetPath, destPrefix) {
+			return fmt.Errorf("%w: %s escapes destination", errZipSlip, f.Name)
+		}
+		if !IsPathInDir(cleanDest, targetPath) {
+			return fmt.Errorf("%w: %s escapes destination", errZipSlip, f.Name)
 		}
 
 		if f.FileInfo().IsDir() {

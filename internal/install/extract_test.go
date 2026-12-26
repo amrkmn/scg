@@ -1,6 +1,8 @@
 package install
 
 import (
+	"archive/zip"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,5 +153,68 @@ func TestFlattenExtractDirRejectsEscape(t *testing.T) {
 	err := FlattenExtractDir(dest, `..\outside`)
 	if err == nil || !strings.Contains(err.Error(), "escapes") {
 		t.Fatalf("expected escape error, got: %v", err)
+	}
+}
+
+func writeTestZip(t *testing.T, zipPath string, entries map[string]string) {
+	t.Helper()
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for name, body := range entries {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExtractZip_RejectsZipSlipWithoutFallback(t *testing.T) {
+	tmp := t.TempDir()
+	zipPath := filepath.Join(tmp, "evil.zip")
+	destDir := filepath.Join(tmp, "dest")
+	writeTestZip(t, zipPath, map[string]string{
+		"../escaped.txt": "pwned",
+	})
+
+	ext := NewExtractor(false, false)
+	err := ext.extractZip(zipPath, destDir)
+	if !errors.Is(err, errZipSlip) {
+		t.Fatalf("expected errZipSlip, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(tmp, "escaped.txt")); !os.IsNotExist(statErr) {
+		t.Fatal("escaped.txt should not have been created outside destDir")
+	}
+}
+
+func TestExtractZip_AllowsDoubleDotInFilename(t *testing.T) {
+	tmp := t.TempDir()
+	zipPath := filepath.Join(tmp, "good.zip")
+	destDir := filepath.Join(tmp, "dest")
+	writeTestZip(t, zipPath, map[string]string{
+		"sub/foo..bar.txt": "hello",
+	})
+
+	ext := NewExtractor(false, false)
+	if err := ext.extractZip(zipPath, destDir); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(destDir, "sub", "foo..bar.txt"))
+	if err != nil {
+		t.Fatalf("expected extracted file: %v", err)
+	}
+	if string(got) != "hello" {
+		t.Fatalf("got %q, want %q", string(got), "hello")
 	}
 }
